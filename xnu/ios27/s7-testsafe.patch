@@ -115,7 +115,7 @@ index e1eedc8..988d823 100644
 +
 +	for (unsigned i = 0; i < 3000; i++) {
 +		proc_t launchd = proc_find(1);
-+		if (launchd != PROC_NULL) {
++		if (launchd != NULL) {
 +			proc_rele(launchd);
 +			break;
 +		}
