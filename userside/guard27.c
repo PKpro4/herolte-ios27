@@ -15,6 +15,8 @@
  * start whose screen stayed as it was, with nothing running. /private/var/herolte/no-restart: only say it. With the first
  * such report all threads of SpringBoard are said, and those of chronod (the widgets' server, where SpringBoard's start waited).
  *
+ * In audiomxd: whether the sound plug-in was taken, and if not, why.
+ *
  * In any other program, only when /private/var/herolte/sample says 1 (test packages): its busy threads, 6 and 12 s after
  * its start, and all of them at 20 s. In cameracaptured and backboardd instead, at the tour's step "stacks": a profile.
  */
@@ -678,6 +680,58 @@ widgets_have_time(void)
 	say("widgets' time: %s", how);
 }
 
+/* ---- the sound plug-in ---- */
+
+/*
+ * Sound and vibration both go through one plug-in of the audio server, HakiosAudio.driver. The server passes over a plug-in
+ * it does not like without a word: here is said, 25 s after its start, whether it is loaded, and if not, what the system's own
+ * bundle functions have against it.
+ */
+#define SOUND_DRIVER    "/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver"
+
+static void *
+sound_watch(void *arg)
+{
+	(void)arg;
+	sleep(25);
+	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+		const char *name = _dyld_get_image_name(i);
+
+		if (name != NULL && strstr(name, "HakiosAudio") != NULL) {
+			say("sound: the plug-in is loaded (%s)", name);
+			return NULL;
+		}
+	}
+	CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)SOUND_DRIVER, strlen(SOUND_DRIVER), true);
+	CFBundleRef bundle = url != NULL ? CFBundleCreate(NULL, url) : NULL;
+	CFErrorRef error = NULL;
+	char why[256] = "no reason given";
+
+	if (bundle == NULL) {
+		say("sound: the plug-in is NOT loaded: no bundle at " SOUND_DRIVER);
+	} else if (!CFBundlePreflightExecutable(bundle, &error)) {
+		CFStringRef text = error != NULL ? CFErrorCopyDescription(error) : NULL;
+
+		if (text != NULL) {
+			(void)CFStringGetCString(text, why, sizeof(why), kCFStringEncodingUTF8);
+			CFRelease(text);
+		}
+		say("sound: the plug-in is NOT loaded: refused before loading: %s", why);
+	} else {
+		say("sound: the plug-in is NOT loaded, though nothing is wrong with it: the server did not look");
+	}
+	if (error != NULL) {
+		CFRelease(error);
+	}
+	if (bundle != NULL) {
+		CFRelease(bundle);
+	}
+	if (url != NULL) {
+		CFRelease(url);
+	}
+	return NULL;
+}
+
 __attribute__((constructor)) static void
 guard_init(void)
 {
@@ -694,6 +748,14 @@ guard_init(void)
 		if (f != NULL && pthread_create(&thread, NULL, tour, f) == 0) {
 			pthread_detach(thread);
 			say("the tour begins");
+		}
+		return;
+	}
+	if (!strcmp(getprogname(), "audiomxd")) {
+		pthread_t thread;
+
+		if (pthread_create(&thread, NULL, sound_watch, NULL) == 0) {
+			pthread_detach(thread);
 		}
 		return;
 	}

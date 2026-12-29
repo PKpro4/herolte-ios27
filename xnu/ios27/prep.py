@@ -206,6 +206,16 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from m2m_fast import fast
 core = scion / 'drivers/media/m2m/hakios.m2m_core.h'
 core.write_text(fast(core.read_text()))
+# the S7's front sensor has a dark level for each colour: its back end changes a line before the core packs it
+for name, was, now in (
+    ('hakios.camera_core.h', '	void (*focus)(const struct hakios_camera_command *c);', '	void (*line)(uint8_t *line, uint32_t w, uint32_t row);   /* a line before it is packed; NULL: as it is */\n'
+     '	void (*focus)(const struct hakios_camera_command *c);'),
+    ('hakios.camera_node.c', 'static uint8_t line_in[CAM_LINE_PIXELS * 2],', 'static uint8_t line_in[CAM_LINE_PIXELS * 2] __attribute__((aligned(8))),'),
+    ('hakios.camera_node.c', '		t1 = mach_absolute_time();\n		cam_raw10_line(', '		if (backend->line != NULL) {\n			backend->line(line_in, w, row);\n		}\n'
+     '		t1 = mach_absolute_time();\n		cam_raw10_line(')):
+    f = scion / 'drivers/camera/core' / name
+    t = f.read_text(); assert t.count(was) == 1, name + ' has changed'
+    f.write_text(t.replace(was, now))
 lst.write_text('\n'.join(out) + '\n')
 stage = scion / 'xnu/stage/90_s7.sh'
 stage.write_text('#!/bin/bash\nset -euo pipefail\n' + ''.join(

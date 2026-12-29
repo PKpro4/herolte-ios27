@@ -138,7 +138,7 @@ new file mode 100644
 index 0000000..75c8183
 --- /dev/null
 +++ b/bsd/dev/herolte_cam27.c
-@@ -0,0 +1,788 @@
+@@ -0,0 +1,916 @@
 +/*
 + * The Galaxy S7's (HEROLTE, Exynos 8890) front camera on iOS 27: the back end of /dev/hakios-camera for the S5K4E6 on
 + * CSIS2. The node, the frame ring and the RAW10 packing are Scion's camera core (hakios.camera_core.h), compiled in; this
@@ -296,6 +296,7 @@ index 0000000..75c8183
 +static bool hc_dead;                    /* DMA or supplies could not be put down: no further stream */
 +static uint32_t hc_tp;                  /* the test pattern */
 +static uint32_t hc_exp = 1020, hc_gain = HC_GAIN_UNITY, hc_frames, hc_last_frm;
++static void hc_raise_set(void);
 +static uint64_t hc_seq;                 /* never twice in a run: the core remembers the last one given */
 +static uint32_t hc_sensor_id = 2;       /* what HAKIOS_CAMERA_SENSOR asked for; 2 the front camera */
 +
@@ -436,6 +437,7 @@ index 0000000..75c8183
 +	(void)hc_sensor_write(0x0202, (uint16_t)hc_exp, 16);
 +	(void)hc_sensor_write(0x0204, (uint16_t)hc_gain, 16);
 +	(void)hc_sensor_write(0x0104, 0, 8);
++	hc_raise_set();
 +}
 +
 +/* ---- the receiver -------------------------------------------------------------------------------------------------- */
@@ -734,9 +736,45 @@ index 0000000..75c8183
 +	}
 +}
 +
-+/* waits (a second at most) for the next frame and publishes it */
++/* ---- the dark level ------------------------------------------------------------------------------------------------- */
++
++/*
++ * The sensor's table takes 38 steps off the dark level of some of its colours and not of others, and a reader knows one
++ * dark level (64): red and blue came out near nothing, the white balance went to its limit, and the picture was green in
++ * the dark and violet in the light. So each place of the 2x2 cell is measured with next to no light (4 lines), at 1x and
++ * at 16x, before the first stream's frames are given, and every line is raised to 64 as it is packed.
++ */
++#define HC_DARK         64u
++#define HC_DARK_MOST    72u             /* above this there was light: not a dark level */
++static uint32_t hc_raise[2][4];         /* at 1x and at 16x; the cell's places: 0 1 above, 2 3 below */
++static uint64_t hc_raise_line[2];       /* what is added now, four pixels a word: the even and the odd lines */
++static bool hc_dark_known;
++
++/* four times the mean of each place of the cell, in the middle */
++static void
++hc_cell_means(uint32_t slot, uint32_t mean[4])
++{
++	vm_offset_t at = hc.frame + slot * HC_SLOT + (HC_H / 2 - 64) * HC_LINE_BYTES;
++	uint64_t sum[4] = { 0, 0, 0, 0 };
++	uint32_t n = 0;
++
++	flush_dcache(at, 128 * HC_LINE_BYTES, 0);
++	for (uint32_t y = 0; y < 128; y += 2) {
++		const volatile uint16_t *a = (const volatile uint16_t *)(at + y * HC_LINE_BYTES), *b = a + HC_W;
++		for (uint32_t x = 0; x < HC_W; x += 4, n++) {
++			sum[0] += a[x] & 0x3ff;
++			sum[1] += a[x + 1] & 0x3ff;
++			sum[2] += b[x] & 0x3ff;
++			sum[3] += b[x + 1] & 0x3ff;
++		}
++	}
++	for (unsigned i = 0; i < 4; i++) {
++		mean[i] = (uint32_t)(sum[i] * 4 / n);
++	}
++}
++
 +static bool
-+hc_next_frame(void)
++hc_wait_frame(uint32_t *slot)
 +{
 +	uint32_t f = hc_last_frm;
 +
@@ -745,12 +783,89 @@ index 0000000..75c8183
 +		f = hc_rd(hc.csis, 0x100);
 +	}
 +	if (f == hc_last_frm) {
-+		printf("HEROLTE CAM: no frame for a second\n");
 +		return false;
 +	}
 +	hc_last_frm = f;
-+	/* the frame just finished: the pointer before the DMA's active one */
-+	uint32_t act = (hc_rd(hc.csis, 0x1030) >> 2) & 7, slot = ((act + 7) & 7) & 3;
++	uint32_t act = (hc_rd(hc.csis, 0x1030) >> 2) & 7;
++	*slot = ((act + 7) & 7) & 3;    /* the frame just finished: the pointer before the DMA's active one */
++	return true;
++}
++
++/* what the lines are raised by, for the gain in use */
++static void
++hc_raise_set(void)
++{
++	uint32_t g = MIN(MAX(hc_gain, HC_GAIN_UNITY), HC_GAIN_MAX) - HC_GAIN_UNITY, all = HC_GAIN_MAX - HC_GAIN_UNITY;
++	uint64_t r[4];
++
++	for (unsigned i = 0; i < 4; i++) {
++		r[i] = (hc_raise[0][i] * (all - g) + hc_raise[1][i] * g + all / 2) / all;
++	}
++	hc_raise_line[0] = (r[0] | r[1] << 16) * 0x100000001ull;
++	hc_raise_line[1] = (r[2] | r[3] << 16) * 0x100000001ull;
++}
++
++/* before any frame is given; false: no frame came */
++static bool
++hc_dark_measure(void)
++{
++	uint32_t lines = hc_exp, gain = hc_gain, mean[2][4], slot = 0;
++	bool dark[2];
++
++	for (unsigned k = 0; k < 2; k++) {
++		hc_set_exposure(4, k ? HC_GAIN_MAX : HC_GAIN_UNITY);
++		for (unsigned n = 0; n < 4; n++) {              /* (an exposure is in the second frame after it is asked for) */
++			if (!hc_wait_frame(&slot)) {
++				return false;
++			}
++		}
++		hc_cell_means(slot, mean[k]);
++		dark[k] = true;
++		for (unsigned i = 0; i < 4; i++) {
++			dark[k] = dark[k] && mean[k][i] <= 4 * HC_DARK_MOST;
++		}
++	}
++	hc_set_exposure(lines, gain);
++	printf("HEROLTE CAM: dark level (quarter steps; 256 is 64): 1x %u %u / %u %u%s, 16x %u %u / %u %u%s\n",
++	    mean[0][0], mean[0][1], mean[0][2], mean[0][3], dark[0] ? "" : " (light)",
++	    mean[1][0], mean[1][1], mean[1][2], mean[1][3], dark[1] ? "" : " (light)");
++	if (dark[0]) {
++		for (unsigned i = 0; i < 4; i++) {
++			hc_raise[0][i] = mean[0][i] < 4 * HC_DARK ? (4 * HC_DARK - mean[0][i] + 2) / 4 : 0;
++			hc_raise[1][i] = !dark[1] ? hc_raise[0][i] : mean[1][i] < 4 * HC_DARK ? (4 * HC_DARK - mean[1][i] + 2) / 4 : 0;
++		}
++		hc_dark_known = true;
++		hc_raise_set();
++	}
++	return true;
++}
++
++/* a line about to be packed: raised, and no higher than white */
++static void
++hc_raise_row(uint8_t *line, uint32_t w, uint32_t row)
++{
++	const uint64_t up = hc_raise_line[row & 1];
++	uint64_t *at = (uint64_t *)(void *)line;
++
++	if (up == 0) {
++		return;
++	}
++	for (uint32_t i = 0; i < w / 4; i++) {
++		uint64_t v = (at[i] & 0x03ff03ff03ff03ffull) + up, over = v & 0x0400040004000400ull;
++		at[i] = (v | (over - (over >> 10))) & 0x03ff03ff03ff03ffull;
++	}
++}
++
++/* waits (a second at most) for the next frame and publishes it */
++static bool
++hc_next_frame(void)
++{
++	uint32_t slot = 0;
++
++	if (!hc_wait_frame(&slot)) {
++		printf("HEROLTE CAM: no frame for a second\n");
++		return false;
++	}
 +	struct cam_shot shot = { .sequence = ++hc_seq, .time = mach_absolute_time(), .lines = hc_exp, .again = hc_gain,
 +		                 .dgain = 0x100, .sensor = hc_sensor_id };
 +	uint32_t lines = 0, gain = 0;
@@ -763,9 +878,16 @@ index 0000000..75c8183
 +	lck_mtx_unlock(&hakios_camera_lock);
 +	cam_ring_wake();
 +
++	hc_frames++;
++	if (hc_frames == 30 || hc_frames % 300 == 0) {
++		uint32_t mean[4];
++		hc_cell_means(slot, mean);
++		printf("HEROLTE CAM: frame %u: %u lines, gain %u/32: the cell's means (quarter steps, as they came) %u %u / %u %u\n",
++		    hc_frames, hc_exp, hc_gain, mean[0], mean[1], mean[2], mean[3]);
++	}
 +	if (asked) {
 +		hc_set_exposure(lines, gain);
-+	} else if (!manual && !hc_tp && ++hc_frames % 3 == 0) {
++	} else if (!manual && !hc_tp && hc_frames % 3 == 0) {
 +		hc_auto_exposure(slot);
 +	}
 +	return true;
@@ -816,7 +938,7 @@ index 0000000..75c8183
 +
 +static const struct cam_backend hc_backend = {
 +	.programs = hc_programs, .over = hc_over, .look = hc_look, .still_good = NULL, .sensor = hc_sensor_cmd,
-+	.focus = hc_focus,
++	.focus = hc_focus, .line = hc_raise_row,
 +};
 +
 +static bool
@@ -831,6 +953,12 @@ index 0000000..75c8183
 +{
 +	cam_ring_wait(hc_wake);
 +	if (!hc_stream_up()) {
++		hc_stream_down();
++		cam_ring_fail();
++		return;
++	}
++	if (!hc_tp && !hc_dark_known && !hc_dark_measure()) {
++		printf("HEROLTE CAM: no frame while the dark level was measured\n");
 +		hc_stream_down();
 +		cam_ring_fail();
 +		return;

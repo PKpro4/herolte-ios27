@@ -158,18 +158,24 @@
  	return 0;
  }
 diff --git a/userland/src/camera_loops.c b/userland/src/camera_loops.c
-index ba4fa12..cb9f703 100644
+index ba4fa12..a29480f 100644
 --- a/userland/src/camera_loops.c
 +++ b/userland/src/camera_loops.c
-@@ -11,7 +11,7 @@
- #define WHITE           959             /* 1023 less the black level of 64 */
+@@ -172,11 +172,13 @@ isp_awb(struct isp *isp, const struct isp_stats *s)
+ 	/*
+ 	 * The nearly grey cells, when there are enough of them (1 in 32); else every cell neither near
+ 	 * white nor near black, when there are enough of those (1 in 16); else every cell's light.
++	 * (The S7: and only when they are 1 in 6 of all coloured ones. What is nearly grey is judged by the white balance as it
++	 * is: a few cells that a wrong one made grey kept it wrong for good, red and blue at 16x of 2x.)
+ 	 */
+ 	const struct isp_loops *l = loops(isp);
+ 	float r, b;
  
- const struct isp_loops isp_loops_usual = {
--	.lines_least = 4, .gain_first = 16, .digital_most = 4, .red_least = 0.5f, .red_most = 4, .blue_least = 0.5f, .blue_most = 4,
-+	.lines_least = 4, .gain_first = 16, .digital_most = 4, .red_least = 0.5f, .red_most = 16, .blue_least = 0.5f, .blue_most = 16, /* the S5K4E6: red and blue some 1/10 to 1/15 of green in a room */
- 	.lux_first = 197, .near = 0, .patience = 0,
- };
- 
+-	if (s->neutral_cells * 32 >= s->cells && s->neutral[0] > 0.01 && s->neutral[1] > 0.01) {
++	if (s->neutral_cells * 32 >= s->cells && s->neutral_cells * 6 >= s->grey_cells && s->neutral[0] > 0.01 && s->neutral[1] > 0.01) {
+ 		r = (float)(1 / s->neutral[0]);
+ 		b = (float)(1 / s->neutral[1]);
+ 	} else if (s->grey_cells * 16 >= s->cells && s->grey[0] > 0.01 && s->grey[1] > 0.01) {
 diff --git a/userland/src/camera_tuning.c b/userland/src/camera_tuning.c
 index 3fab0ab..15cd79c 100644
 --- a/userland/src/camera_tuning.c

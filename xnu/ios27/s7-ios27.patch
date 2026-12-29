@@ -4358,7 +4358,7 @@ index 9da542f..5a6cfeb 100644
 +		data[199] = '\0';
 +		printf("HEROLTE AUDIO: plug-in: %s", data);
 +	}
-+	return 0;
++	return IOCGROUP(command) == 'r' && (command & 0xff) <= 2 && (command & IOC_IN) ? 0 : ENOTTY;
 +}
 +
 +static const struct cdevsw ha_cdevsw = {
