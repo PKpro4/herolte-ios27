@@ -1,0 +1,2418 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index e045769..3ad58a1 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -182,6 +182,7 @@
+ bsd/dev/hakios.s6e3ha8.c	optional scion_generic_arm64
+ bsd/dev/herolte_battery.c	optional scion_generic_arm64
+ bsd/dev/herolte_gpu.c	optional scion_generic_arm64
++bsd/dev/herolte_wifi27.c	optional scion_generic_arm64
+ bsd/dev/herolte_drop.c	optional scion_generic_arm64
+ bsd/dev/herolte_stubs.c	optional scion_generic_arm64
+ bsd/dev/herolte_extras.c	optional scion_generic_arm64
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index c8b93b3..2095c15 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -22,6 +22,7 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include "hakios.exynos_gpio.h"   /* GPJ1 is Wi-Fi's and Bluetooth's: written under its lock */
++#include "herolte_wifi27.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void herolte_gpu_probe(void);
+@@ -3756,15 +3757,9 @@ hg_twrp_thread(void *arg, __unused wait_result_t wr)
+ /*
+  * Boot-arg herowifi=1, the first step of Wi-Fi: the BCM4359 is on PCIe channel 0 (FSYS1), as Linux's pci-exynos.c brings it up.
+  * In its order and with its timing: the chip gets #PERST high about 20 ms before the link starts, not half a minute, and Samsung's
+- * driver tries up to ten times. The LTSSM's history says how far each try got. The firmware is bsd/dev/herolte_wifi.c.
++ * driver tries up to ten times. The LTSSM's history says how far each try got. This file is the link's only owner; the
++ * chip behind it is bsd/dev/herolte_wifi27.c's.
+  */
+-/* iOS 27: bsd/dev/herolte_wifi.c (the firmware, en0) is not carried over yet */
+-static void
+-herolte_wifi_firmware(__unused vm_offset_t cfg)
+-{
+-	printf("HEROLTE WIFI: no firmware loader in this kernel\n");
+-}
+-
+ static void
+ hw_step(const char *what)
+ {
+@@ -3849,9 +3844,10 @@ hw_history(vm_offset_t elbi)
+ static void
+ hg_wifi_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+-	/* the firmware is a file of the drop zone (herolte_drop.c installs it before launchd): as soon as it is there */
+-	unsigned waited = 0;
+-	printf("HEROLTE WIFI: the firmware's files after %u ms\n", waited);
++	/* herowifi=2 and 3: the firmware is a file of the drop zone; without it the hardware is left alone */
++	if (!herolte_wifi27_wait_files()) {
++		return;
++	}
+ 	vm_offset_t pins = ml_io_map(0x14CC0000u, 0x1000), cmu = ml_io_map(0x156e0000u, 0x1000), pmu = ml_io_map(0x105c0000u, 0x1000);
+ 	vm_offset_t elbi = ml_io_map(0x15660000u, 0x1000), phy = ml_io_map(0x15630000u, 0x1000), sys = ml_io_map(0x15601000u, 0x1000);
+ 	vm_offset_t dbi = ml_io_map(0x157a0000u, 0x1000), pcs = ml_io_map(0x156f0000u, 0x1000), cfg = ml_io_map(0x1c000000u, 0x1000);
+@@ -3964,7 +3960,7 @@ hg_wifi_thread(__unused void *arg, __unused wait_result_t wr)
+ 	hg_wr(cfg, 0x80, 0x18000000u);                          /* BAR0's window: ChipCommon */
+ 	printf("HEROLTE WIFI: bar0 %#x bar2 %#x command %#x window %#x\n", hg_rd(cfg, 0x10), hg_rd(cfg, 0x18), hg_rd(cfg, 0x04), hg_rd(cfg, 0x80));
+ 	hw_step("the firmware");
+-	herolte_wifi_firmware(cfg);
++	herolte_wifi27_start(cfg);
+ }
+ 
+ /*
+@@ -4101,9 +4097,7 @@ herolte_gpu_probe(void)
+ 	PE_parse_boot_argn("herogpu_flush", &hg_flush_mode, sizeof(hg_flush_mode));
+ 	PE_parse_boot_argn("herogpu_sleep_us", &hg_sleep_us, sizeof(hg_sleep_us));
+ 	PE_parse_boot_argn("herogpu_sleep_present", &hg_sleep_present, sizeof(hg_sleep_present));
+-	int wifi = 0;                                          /* iOS 27: herolte_wifi.c is not carried over yet; herowifi=1: the link only */
+-	PE_parse_boot_argn("herowifi", &wifi, sizeof(wifi));
+-	if (wifi &&
++	if (herolte_wifi27_level() > 0 &&               /* boot-arg herowifi=1 to 3 (bsd/dev/herolte_wifi27.c) */
+ 	    kernel_thread_start(hg_wifi_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/bsd/dev/herolte_wifi27.c b/bsd/dev/herolte_wifi27.c
+new file mode 100644
+index 0000000..0d5b248
+--- /dev/null
++++ b/bsd/dev/herolte_wifi27.c
+@@ -0,0 +1,2312 @@
++/*
++ * The Galaxy S7 (HEROLTE, SM-G930F, Exynos 8890) on iOS 27: the Wi-Fi of the S7's iOS 16 kernel (xnu patches 0308 to 0315,
++ * its bsd/dev/herolte_wifi.c), over the station and network layer this kernel already has (hakios.sta.c, hakios.net.c,
++ * hakios.apple80211.c, hakios.wlan.cpp).
++ *
++ *   herowifi=0   (default) nothing: no mapping, no hardware access, no thread
++ *   herowifi=1   the PCIe link, the chip's identifiers
++ *   herowifi=2   ... the firmware, the rings, one scan written to the log
++ *   herowifi=3   ... en0 and the station for iOS
++ *
++ * One owner of the PCIe link: bsd/dev/herolte_gpu.c (hg_wifi_thread) brings it up and assigns BAR0 and BAR2, once, and calls
++ * herolte_wifi27_start(). Nothing here touches the root complex, its PHY, its clocks or the GPIOs.
++ *
++ * The BCM4359 as Linux's brcmfmac drives it (chip.c, pcie.c, msgbuf.c, commonring.c; ISC license): the backplane's cores
++ * from the enumeration ROM, the ARM and the radio cores held, firmware and NVRAM into the chip's memory, the ARM let go,
++ * then msgbuf rings, polled; no interrupt. The WPA2 handshake is done here.
++ *
++ * Everything the chip or the air says is checked before it is used as a length, an index or an address; every wait ends.
++ * A read over a PCIe link that has died can still stop the machine: that is why the default is off.
++ *
++ * The firmware, the NVRAM and the CLM are the phone's own, from the drop zone (/private/var/herolte/wifi/: fw.bin,
++ * nvram.txt, clm.blob; network.txt optional): they are not in this repository.
++ *
++ * Not yet run on a phone under iOS 27.
++ */
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) && !defined(ARM64_BOARD_CONFIG_STARLTE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/proc.h>
++#include <string.h>
++#include <sys/vnode_internal.h>
++#include <sys/kauth.h>
++#include <sys/random.h>
++#include <kern/kalloc.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <mach/mach_time.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <sys/hakios.net.h>
++#include <sys/hakios.sta.h>
++#include "herolte_wifi27.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
++extern void IOSleep(unsigned milliseconds);
++extern void thread_set_thread_name(thread_t thread, const char *name);
++extern _Atomic bool herolte_drop_settled;       /* bsd/dev/herolte_drop.c: the drop zone's files are all there */
++
++#define HW_BAR0_PA      0x1c100000u
++#define HW_BAR2_PA      0x1c400000u
++#define HW_BAR2_BYTES   0x400000u
++#define HW_ENUM_BASE    0x18000000u
++#define HW_RAMBASE      0x160000u           /* a 4359 of revision 9 or later */
++#define HW_FW_MAX       (1024u * 1024u)
++#define HW_NVRAM_MAX    (16u * 1024u)
++#define HW_CLM_MAX      (64u * 1024u)
++#define HW_FILES        "/private/var/herolte/wifi/"
++#define HW_FILES_WAIT_MS 120000u
++#define HW_PCI_BROADCOM 0x14e4u
++#define HW_CHIP_4359    0x4359u
++#define HW_SHARED_BYTES 76u             /* of the firmware's shared structure, what is read and written here */
++#define HW_RXOFF_MOST   64u             /* the completions' data offset the firmware may ask for */
++
++#define BCMA_IOCTL      0x408u
++#define BCMA_RESET_CTL  0x800u
++#define IOCTL_CLK       1u
++#define IOCTL_FGC       2u
++#define IOCTL_CPUHALT   0x20u
++#define IOCTL_PHYCLOCK  4u
++#define IOCTL_PHYRESET  8u
++
++#define CORE_D11        0x812u
++#define CORE_PCIE2      0x83cu
++#define CORE_CR4        0x83eu
++
++static vm_offset_t hw_cfg, hw_regs, hw_tcm;
++static uint32_t hw_ram_end;             /* HW_RAMBASE + the chip's RAM size: offsets in BAR2 the firmware names end here */
++static int hw_level = -1;               /* herowifi, read once */
++
++#ifndef HW_HOST_TEST
++static uint32_t
++hw_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile ("dsb osh" ::: "memory");
++	return v;
++}
++
++static void
++hw_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++static void
++hw_dsb(void)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++#endif /* HW_HOST_TEST */
++
++/* A wipe the compiler may not leave out. */
++static void
++hw_wipe(void *p, size_t n)
++{
++	memset(p, 0, n);
++	__asm__ volatile ("" : : "r" (p) : "memory");
++}
++
++/* len bytes at BAR2 offset off lie in the chip's RAM, aligned: device memory faults on an unaligned access. */
++static bool
++hw_in_ram(uint32_t off, uint32_t len, uint32_t align)
++{
++	return (off & (align - 1)) == 0 && off >= HW_RAMBASE && off < hw_ram_end && len <= hw_ram_end - off;
++}
++
++/* A backplane address through BAR0's window. */
++static uint32_t
++bp_rd(uint32_t addr)
++{
++	hw_wr(hw_cfg, 0x80, addr & ~0xfffu);
++	return hw_rd(hw_regs, addr & 0xfffu);
++}
++
++static void
++bp_wr(uint32_t addr, uint32_t v)
++{
++	hw_wr(hw_cfg, 0x80, addr & ~0xfffu);
++	hw_wr(hw_regs, addr & 0xfffu, v);
++}
++
++/* brcmf_chip_dmp_get_regaddr(): the core's registers and wrapper, from the descriptors after its two first ones. */
++static bool
++hw_core_addrs(uint32_t *erom, uint32_t *base, uint32_t *wrap)
++{
++	uint32_t val = bp_rd(*erom), wraptype;
++	*erom += 4;
++	*base = *wrap = 0;
++	if ((val & 0xf) == 3) {         /* a master port */
++		wraptype = 3;
++	} else if ((val & 0xf & ~8u) == 5) {
++		*erom -= 4;
++		wraptype = 2;
++	} else {
++		*erom -= 4;
++		return false;
++	}
++	unsigned budget = 64;                   /* descriptors of one core: a ROM that reads as zeros ends too */
++	do {
++		uint32_t kind;
++		do {
++			if (budget-- == 0) {
++				return false;
++			}
++			val = bp_rd(*erom);
++			*erom += 4;
++			kind = val & 0xf;
++			if ((kind & ~8u) == 5) {
++				kind = 5;
++			}
++			if (kind == 0xf) {
++				*erom -= 4;
++				return false;
++			}
++		} while (kind != 5 && kind != 1);
++		if (kind == 1) {
++			*erom -= 4;
++			return true;
++		}
++		if (val & 8) {
++			*erom += 4;
++		}
++		uint32_t sizetype = (val >> 4) & 3;
++		if (sizetype == 3) {
++			uint32_t size = bp_rd(*erom);
++			*erom += 4;
++			if (size & 8) {
++				*erom += 4;
++			}
++		}
++		if (sizetype > 1) {
++			continue;
++		}
++		uint32_t type = (val >> 6) & 3;
++		if (*base == 0 && type == 0) {
++			*base = val & 0xfffff000u;
++		}
++		if (*wrap == 0 && type == wraptype) {
++			*wrap = val & 0xfffff000u;
++		}
++	} while (*base == 0 || *wrap == 0);
++	return true;
++}
++
++static void
++hw_core_disable(uint32_t wrap, uint32_t prereset, uint32_t reset)
++{
++	if (!(bp_rd(wrap + BCMA_RESET_CTL) & 1)) {
++		bp_wr(wrap + BCMA_IOCTL, prereset | IOCTL_FGC | IOCTL_CLK);
++		(void)bp_rd(wrap + BCMA_IOCTL);
++		bp_wr(wrap + BCMA_RESET_CTL, 1);
++		delay(20);
++		for (unsigned t = 0; t < 30 && bp_rd(wrap + BCMA_RESET_CTL) != 1; t++) {
++			delay(10);
++		}
++	}
++	bp_wr(wrap + BCMA_IOCTL, reset | IOCTL_FGC | IOCTL_CLK);
++	(void)bp_rd(wrap + BCMA_IOCTL);
++}
++
++static void
++hw_core_reset(uint32_t wrap, uint32_t prereset, uint32_t reset, uint32_t postreset)
++{
++	hw_core_disable(wrap, prereset, reset);
++	for (unsigned t = 0; t < 50 && (bp_rd(wrap + BCMA_RESET_CTL) & 1); t++) {
++		bp_wr(wrap + BCMA_RESET_CTL, 0);
++		delay(50);
++	}
++	bp_wr(wrap + BCMA_IOCTL, postreset | IOCTL_CLK);
++	(void)bp_rd(wrap + BCMA_IOCTL);
++}
++
++/* The whole of a file of the drop zone; its length, or 0. */
++static uint32_t
++hw_read_file(const char *path, void *buf, uint32_t max)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int resid = 0;
++	int error = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++	if (error == 0) {
++		error = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)max, 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		vnode_close(vp, FREAD, ctx);
++	}
++	if (error != 0 || resid < 0 || (uint32_t)resid > max) {
++		printf("HEROLTE WIFI: %s: not read (error %d)\n", path, error);
++		return 0;
++	}
++	return max - (uint32_t)resid;
++}
++
++/*
++ * brcmf_fw_nvram_strip(): the text as the firmware wants it, each key=value ended by a zero, without comments, padded to a
++ * word, and last a word with its length in words and the complement of that. The result takes the place of the text.
++ */
++static uint32_t
++hw_nvram_strip(char *text, uint32_t len)
++{
++	uint32_t in = 0, out = 0;
++	while (in < len) {
++		while (in < len && (text[in] == ' ' || text[in] == '\t' || text[in] == '\r' || text[in] == '\n')) {
++			in++;
++		}
++		if (in < len && text[in] == '#') {
++			while (in < len && text[in] != '\n') {
++				in++;
++			}
++			continue;
++		}
++		uint32_t start = in;
++		bool has_value = false;
++		while (in < len && text[in] != '\n' && text[in] != '\r' && text[in] != ' ' && text[in] != '\t' && text[in] != '#') {
++			has_value = has_value || text[in] == '=';
++			in++;
++		}
++		if (has_value) {
++			for (uint32_t i = start; i < in; i++) {
++				text[out++] = text[i];
++			}
++			text[out++] = 0;
++		}
++		while (in < len && text[in] != '\n') {
++			in++;
++		}
++	}
++	text[out++] = 0;
++	while (out & 3) {
++		text[out++] = 0;
++	}
++	uint32_t words = out / 4, token = (~words << 16) | (words & 0xffff);
++	memcpy(text + out, &token, 4);
++	return out + 4;
++}
++
++static void
++hw_copy_to_tcm(uint32_t addr, const uint8_t *from, uint32_t len)
++{
++	for (uint32_t i = 0; i < len; i += 4) {
++		uint32_t word = 0;
++		memcpy(&word, from + i, len - i < 4 ? len - i : 4);
++		hw_wr(hw_tcm, addr + i, word);
++	}
++}
++
++/* What the firmware's console holds beyond index *done, line by line. */
++static void
++hw_console(uint32_t console, uint32_t *done)
++{
++	static char line[160];
++	static unsigned used;
++	if (!hw_in_ram(console, 20, 4)) {
++		return;
++	}
++	uint32_t buf = hw_rd(hw_tcm, console + 8), size = hw_rd(hw_tcm, console + 12), at = hw_rd(hw_tcm, console + 16);
++	if (buf == 0 || (buf & 3) || size == 0 || size > HW_BAR2_BYTES || buf >= HW_BAR2_BYTES - size || at >= size) {
++		return;
++	}
++	if (*done >= size) {
++		*done = 0;
++	}
++	for (unsigned left = 8192; left > 0 && *done != at; left--) {
++		uint32_t word = hw_rd(hw_tcm, buf + (*done & ~3u));
++		char c = (char)(word >> ((*done & 3) * 8));
++		*done = (*done + 1) % size;
++		if (c == '\r') {
++			continue;
++		}
++		if (c == '\n' || used == sizeof(line) - 1) {
++			line[used] = 0;
++			printf("HEROLTE WIFI: firmware: %s\n", line);
++			used = 0;
++		}
++		if (c != '\n') {
++			line[used++] = c;
++		}
++	}
++}
++
++/*
++ * Third step, the conversation (brcmfmac's msgbuf.c and commonring.c): five rings in the phone's memory that the chip reads
++ * and writes itself, their indices in the chip's memory. Polled; no interrupt. The memory is a block of the first DRAM bank
++ * that XNU does not own, mapped uncached, at the same address for the chip (there is no IOMMU on this PCIe).
++ */
++#define HW_DMA_PA       0x8f000000u
++#define HW_DMA_BYTES    0x100000u
++#define HW_RING_CTRL    0x00000u            /* H2D control submit: 64 x 40 */
++#define HW_RING_CTRLCPL 0x01000u            /* D2H control complete: 64 x 24 */
++#define HW_RING_RXPOST  0x10000u            /* H2D rx post: 1024 x 32 */
++#define HW_RING_TXCPL   0x20000u            /* D2H tx complete: 1024 x 16 */
++#define HW_RING_RXCPL   0x30000u            /* D2H rx complete: 1024 x 32 */
++#define HW_SCRATCH      0x40000u
++#define HW_RINGUPD      0x41000u
++#define HW_IOCTL_REQ    0x42000u
++#define HW_CTRL_BUFS    0x50000u            /* 16 buffers of 8 KiB: 8 for answers, 8 for events */
++#define HW_CTRL_BUF     8192u
++#define HW_RX_BUFS      0x80000u            /* 64 buffers of 2 KiB for frames from the chip */
++#define HW_RX_COUNT     64u
++#define HW_RX_ID        0x100u
++#define HW_TX_BUFS      0xc0000u            /* 64 of 2 KiB for frames to it */
++#define HW_TX_COUNT     64u
++#define HW_TX_ID        0x200u
++#define HW_FLOWRING     0xb0000u            /* H2D flow ring 2, the only one: 512 x 48 */
++#define HW_FLOW_ID      2u
++#define HW_FRAME        2048u
++
++#define MSG_FLOW_RING_CREATE    0x3
++#define MSG_FLOW_RING_CREATE_CMPLT 0x4
++#define MSG_FLOW_RING_DELETE    0x5
++#define MSG_FLOW_RING_DELETE_CMPLT 0x6
++#define MSG_IOCTLPTR_REQ        0x9
++#define MSG_IOCTLRESP_BUF_POST  0xb
++#define MSG_IOCTL_CMPLT         0xc
++#define MSG_EVENT_BUF_POST      0xd
++#define MSG_WL_EVENT            0xe
++#define MSG_TX_POST             0xf
++#define MSG_TX_STATUS           0x10
++#define MSG_RXBUF_POST          0x11
++#define MSG_RX_CMPLT            0x12
++
++#define WLC_UP          2
++#define WLC_DOWN        3
++#define WLC_SET_INFRA   20
++#define WLC_GET_BSSID   23
++#define WLC_SET_SSID    26
++#define WLC_DISASSOC    52
++#define WLC_SET_PM      86
++#define WLC_GET_RSSI    127
++#define WLC_GET_VAR     262
++#define WLC_SET_VAR     263
++#define E_SET_SSID      0
++#define E_DEAUTH_IND    6
++#define E_DISASSOC_IND  12
++#define E_LINK          16
++#define E_ESCAN_RESULT  69
++#define ALGO_TKIP       2
++#define ALGO_AES_CCM    4
++
++static vm_offset_t hw_dma;
++static uint32_t hw_pcie2, hw_h2d_w, hw_h2d_r, hw_d2h_w, hw_d2h_r, hw_rx_off, hw_console_at, hw_console_done;
++static uint16_t hw_ctrl_w, hw_cpl_r;
++static uint16_t hw_trans;
++static int16_t hw_resp_status;
++static uint16_t hw_resp_len;
++static uint32_t hw_resp_id;
++static bool hw_resp_seen;
++static unsigned hw_ssids;
++static bool hw_link, hw_keyed;
++static int hw_joined;
++static char hw_ssid_seen[48][33];
++static uint8_t hw_mac[6], hw_bssid[6];
++/*
++ * Once the firmware runs, one thread of ours (hw_service) looks at the chip every few milliseconds, and the station's calls
++ * (sweet_sta.c's thread) and iOS's frames reach it too: everything that touches the chip is under hw_lock.
++ */
++static LCK_GRP_DECLARE(hw_lock_group, "herolte-wifi");
++static LCK_MTX_DECLARE(hw_lock, &hw_lock_group);
++#define HW_HEARD_MOST   64u
++static struct hakios_sta_bss *hw_heard;         /* by the scan under way or the last one */
++static unsigned hw_heard_count;
++static bool hw_scan_done;
++static enum hakios_sta_phase hw_phase = HAKIOS_STA_OFF;
++static struct hakios_sta_bss hw_target;         /* the network joined or being joined */
++static unsigned hw_mic_bad;                     /* message 3s whose MIC did not match, in this join */
++static bool hw_open;                            /* the network joined has no keys */
++static uint16_t hw_rxpost_w, hw_rxcpl_r, hw_txcpl_r, hw_flow_w;
++static int hw_flow;                             /* 0 none, 1 asked for, 2 open, -1 refused */
++static uint32_t hw_tx_next, hw_tx_done, hw_rx_frames;
++
++#ifndef HW_HOST_TEST
++static uint16_t
++hw_rd16(vm_offset_t base, uint32_t off)
++{
++	uint16_t v = *(volatile uint16_t *)(base + off);
++	__asm__ volatile ("dsb osh" ::: "memory");
++	return v;
++}
++
++static void
++hw_wr16(vm_offset_t base, uint32_t off, uint16_t v)
++{
++	*(volatile uint16_t *)(base + off) = v;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++#endif /* HW_HOST_TEST */
++
++/* An item of the control submit ring, written by fill(), then the index and the doorbell. */
++static bool
++hw_submit(void (*fill)(volatile uint8_t *item, void *arg), void *arg)
++{
++	uint16_t next = (uint16_t)((hw_ctrl_w + 1) % 64);
++	for (unsigned t = 0; t < 200 && next == hw_rd16(hw_tcm, hw_h2d_r); t++) {
++		IOSleep(5);
++	}
++	if (next == hw_rd16(hw_tcm, hw_h2d_r)) {
++		printf("HEROLTE WIFI: the control ring stays full\n");
++		return false;
++	}
++	volatile uint8_t *item = (volatile uint8_t *)(hw_dma + HW_RING_CTRL + hw_ctrl_w * 40u);
++	for (unsigned i = 0; i < 40; i++) {
++		item[i] = 0;
++	}
++	fill(item, arg);
++	hw_dsb();
++	hw_ctrl_w = next;
++	hw_wr16(hw_tcm, hw_h2d_w, hw_ctrl_w);
++	bp_wr(hw_pcie2 + 0x140, 1);
++	return true;
++}
++
++static void
++hw_put32(volatile uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)v;
++	p[1] = (uint8_t)(v >> 8);
++	p[2] = (uint8_t)(v >> 16);
++	p[3] = (uint8_t)(v >> 24);
++}
++
++static void
++hw_put16(volatile uint8_t *p, uint16_t v)
++{
++	p[0] = (uint8_t)v;
++	p[1] = (uint8_t)(v >> 8);
++}
++
++static uint32_t
++hw_get32(const volatile uint8_t *p)
++{
++	return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static uint16_t
++hw_get16(const volatile uint8_t *p)
++{
++	return (uint16_t)(p[0] | (p[1] << 8));
++}
++
++static uint32_t
++hw_get32be(const volatile uint8_t *p)
++{
++	return ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
++}
++
++static uint16_t
++hw_get16be(const volatile uint8_t *p)
++{
++	return (uint16_t)((p[0] << 8) | p[1]);
++}
++
++/* The group cipher in a network's elements' RSN element (2 TKIP, 4 CCMP), 0xff if it has none. */
++static uint8_t
++hw_bss_group(const struct hakios_sta_bss *bss)
++{
++	const uint8_t *ie = bss->elements;
++	uint32_t len = bss->elements_length;
++	for (uint32_t i = 0; i + 2 <= len; i += 2u + ie[i + 1]) {
++		if (ie[i] == 0x30 && ie[i + 1] >= 6 && i + 8 <= len) {
++			return ie[i + 7];
++		}
++	}
++	return 0xff;
++}
++
++/* One wl_bss_info_le of an escan result into the list of what the scan heard (once per access point). */
++static void
++hw_heard_one(const volatile uint8_t *bss, uint32_t blen)
++{
++	struct hakios_sta_bss *b = NULL;
++	unsigned i;
++	if (hw_heard == NULL || blen < 124) {
++		return;
++	}
++	for (i = 0; i < hw_heard_count; i++) {
++		bool same = true;
++		for (unsigned k = 0; k < 6 && same; k++) {
++			same = hw_heard[i].bssid[k] == bss[8 + k];
++		}
++		if (same) {
++			b = &hw_heard[i];
++			break;
++		}
++	}
++	if (b == NULL) {
++		if (hw_heard_count == HW_HEARD_MOST) {
++			return;
++		}
++		b = &hw_heard[hw_heard_count++];
++	}
++	memset(b, 0, sizeof(*b));
++	for (unsigned k = 0; k < 6; k++) {
++		b->bssid[k] = bss[8 + k];
++	}
++	b->ssid_length = bss[18] > 32 ? 32 : bss[18];
++	for (unsigned k = 0; k < b->ssid_length; k++) {
++		b->ssid[k] = bss[19 + k];
++	}
++	unsigned channel = bss[88] ? bss[88] : hw_get16(bss + 72) & 0xffu;      /* the control channel */
++	b->frequency = (uint16_t)(channel == 14 ? 2484 : channel <= 14 ? 2407 + 5 * channel : 5000 + 5 * channel);
++	b->rssi = (int16_t)hw_get16(bss + 78);
++	b->beacon_interval = hw_get16(bss + 14);
++	b->capability = hw_get16(bss + 16);
++	uint32_t off = hw_get16(bss + 116), len = hw_get32(bss + 120);
++	if (off <= blen && len <= blen - off && len <= sizeof(b->elements)) {
++		for (uint32_t k = 0; k < len; k++) {
++			b->elements[k] = bss[off + k];
++		}
++		b->elements_length = (uint16_t)len;
++	}
++}
++
++/* struct msgbuf_rx_ioctl_resp_or_event: buffer n (0-7 answers, 8-15 events) given to the chip, its pktid n + 1. */
++static void
++hw_fill_post(volatile uint8_t *item, void *arg)
++{
++	uint32_t n = (uint32_t)(uintptr_t)arg;
++	item[0] = n < 8 ? MSG_IOCTLRESP_BUF_POST : MSG_EVENT_BUF_POST;
++	hw_put32(item + 4, n + 1);
++	hw_put16(item + 8, HW_CTRL_BUF);
++	hw_put32(item + 16, HW_DMA_PA + HW_CTRL_BUFS + n * HW_CTRL_BUF);
++}
++
++struct hw_req {
++	uint32_t cmd;
++	uint16_t in_len, out_len;
++};
++
++/* struct msgbuf_ioctl_req_hdr */
++static void
++hw_fill_ioctl(volatile uint8_t *item, void *arg)
++{
++	struct hw_req *r = arg;
++	item[0] = MSG_IOCTLPTR_REQ;
++	hw_put32(item + 4, 0xfffe);
++	hw_put32(item + 8, r->cmd);
++	hw_put16(item + 12, ++hw_trans);
++	hw_put16(item + 14, r->in_len);
++	hw_put16(item + 16, r->out_len);
++	hw_put32(item + 24, HW_DMA_PA + HW_IOCTL_REQ);
++}
++
++static void
++hw_event(const volatile uint8_t *pkt, uint16_t len)
++{
++	if (len < 72) {
++		return;
++	}
++	uint32_t type = hw_get32be(pkt + 28), status = hw_get32be(pkt + 32), datalen = hw_get32be(pkt + 44);
++	if (type != E_ESCAN_RESULT) {
++		unsigned flags = ((unsigned)pkt[26] << 8) | pkt[27];
++		printf("HEROLTE WIFI: event %u status %u reason %u flags %#x\n", type, status, hw_get32be(pkt + 36), flags);
++		if (type == E_LINK) {
++			hw_link = (flags & 1) != 0;
++			hw_keyed = hw_keyed && hw_link;                 /* a new link, a new handshake */
++		} else if (type == E_DEAUTH_IND || type == E_DISASSOC_IND) {
++			hw_link = hw_keyed = false;
++		} else if (type == E_SET_SSID) {
++			hw_joined = status == 0 ? 1 : -1;
++		}
++		return;
++	}
++	if (status != 8) {
++		printf("HEROLTE WIFI: scan done, status %u, %u access points\n", status, hw_heard_count);
++		hw_scan_done = true;
++		return;
++	}
++	const volatile uint8_t *res = pkt + 72;
++	if (datalen < 12 + 80 || datalen > (uint32_t)len - 72) {
++		return;
++	}
++	const volatile uint8_t *end = res + datalen;
++	uint16_t count = hw_get16(res + 10);
++	const volatile uint8_t *bss = res + 12;
++	for (uint16_t i = 0; i < count && end - bss >= 80; i++) {
++		uint32_t blen = hw_get32(bss + 4);
++		uint8_t slen = bss[18];
++		char ssid[33];
++		if (slen > 32) {
++			slen = 32;
++		}
++		for (unsigned k = 0; k < slen; k++) {
++			char c = (char)bss[19 + k];
++			ssid[k] = (c >= 0x20 && c < 0x7f) ? c : '?';
++		}
++		ssid[slen] = 0;
++		bool seen = false;
++		for (unsigned k = 0; k < hw_ssids && !seen; k++) {
++			seen = strcmp(hw_ssid_seen[k], ssid) == 0;
++		}
++		if (blen <= (size_t)(end - bss)) {
++			hw_heard_one(bss, blen);
++		}
++		if (!seen && hw_ssids < 48) {
++			strlcpy(hw_ssid_seen[hw_ssids++], ssid, 33);
++			printf("HEROLTE WIFI: network \"%s\" %02x:%02x:%02x:%02x:%02x:%02x channel %u, %d dBm\n", slen ? ssid : "(hidden)",
++			    bss[8], bss[9], bss[10], bss[11], bss[12], bss[13], hw_get16(bss + 72) & 0xff, (int16_t)hw_get16(bss + 78));
++		}
++		if (blen < 80 || blen > (size_t)(end - bss)) {
++			break;
++		}
++		bss += blen;
++	}
++}
++
++/*
++ * Frames (msgbuf.c): buffers posted to the rx ring come back full through the rx complete ring as Ethernet frames; frames
++ * out go through one flow ring, made when the access point is known. EAPOL frames wait here for the handshake, which
++ * runs outside the drain (it makes ioctls, and they drain); every other frame goes up through en0 (sweet_net.c).
++ */
++#define HW_EAPOL_SLOTS  4u
++#define HW_EAPOL_MAX    512u
++static uint8_t hw_eapol_q[HW_EAPOL_SLOTS][HW_EAPOL_MAX];
++static uint16_t hw_eapol_len[HW_EAPOL_SLOTS];
++static unsigned hw_eapol_in, hw_eapol_out;
++static bool hw_en0;                             /* en0 is made (herolte_wifi_early) */
++
++/* struct msgbuf_rx_bufpost: rx buffer n to the chip */
++static void
++hw_rx_post(uint32_t n)
++{
++	volatile uint8_t *item = (volatile uint8_t *)(hw_dma + HW_RING_RXPOST + hw_rxpost_w * 32u);
++	for (unsigned i = 0; i < 32; i++) {
++		item[i] = 0;
++	}
++	item[0] = MSG_RXBUF_POST;
++	hw_put32(item + 4, HW_RX_ID + n);
++	hw_put16(item + 10, HW_FRAME);
++	hw_put32(item + 24, HW_DMA_PA + HW_RX_BUFS + n * HW_FRAME);
++	hw_dsb();
++	hw_rxpost_w = (uint16_t)((hw_rxpost_w + 1) % 1024);
++	hw_wr16(hw_tcm, hw_h2d_w + 4, hw_rxpost_w);
++	bp_wr(hw_pcie2 + 0x140, 1);
++}
++
++/* struct msgbuf_tx_flowring_create_req: to the access point, from us, TID 0 */
++static void
++hw_fill_flow(volatile uint8_t *item, __unused void *arg)
++{
++	item[0] = MSG_FLOW_RING_CREATE;
++	for (unsigned i = 0; i < 6; i++) {
++		item[8 + i] = hw_bssid[i];
++		item[14 + i] = hw_mac[i];
++	}
++	hw_put16(item + 22, HW_FLOW_ID);
++	hw_put16(item + 28, 512);
++	hw_put16(item + 30, 48);
++	hw_put32(item + 32, HW_DMA_PA + HW_FLOWRING);
++}
++
++/* struct msgbuf_tx_msghdr: an Ethernet frame through the flow ring, its header in the message, the rest by address */
++static bool
++hw_tx(const uint8_t *frame, uint32_t len)
++{
++	if (hw_flow != 2 || len < 14 || len > HW_FRAME) {
++		return false;
++	}
++	uint16_t next = (uint16_t)((hw_flow_w + 1) % 512);
++	if (next == hw_rd16(hw_tcm, hw_h2d_r + HW_FLOW_ID * 4) || hw_tx_next - hw_tx_done >= HW_TX_COUNT) {
++		return false;                                   /* the ring or our buffers are full: dropped (TCP sends again) */
++	}
++	uint32_t n = hw_tx_next++ % HW_TX_COUNT;
++	volatile uint8_t *buf = (volatile uint8_t *)(hw_dma + HW_TX_BUFS + n * HW_FRAME);
++	for (uint32_t i = 0; i < len; i++) {
++		buf[i] = frame[i];
++	}
++	volatile uint8_t *item = (volatile uint8_t *)(hw_dma + HW_FLOWRING + hw_flow_w * 48u);
++	for (unsigned i = 0; i < 48; i++) {
++		item[i] = 0;
++	}
++	item[0] = MSG_TX_POST;
++	hw_put32(item + 4, HW_TX_ID + n);
++	for (unsigned i = 0; i < 14; i++) {
++		item[8 + i] = frame[i];
++	}
++	item[22] = 1;                                           /* 802.3, priority 0 */
++	item[23] = 1;
++	hw_put32(item + 32, HW_DMA_PA + HW_TX_BUFS + n * HW_FRAME + 14);
++	hw_put16(item + 42, (uint16_t)(len - 14));
++	hw_dsb();
++	hw_flow_w = next;
++	hw_wr16(hw_tcm, hw_h2d_w + HW_FLOW_ID * 4, hw_flow_w);
++	bp_wr(hw_pcie2 + 0x140, 1);
++	return true;
++}
++
++static void
++hw_frame(const volatile uint8_t *f, uint32_t len)
++{
++	if (len < 14) {
++		return;
++	}
++	hw_rx_frames++;
++	uint16_t type = hw_get16be(f + 12);
++	if (type == 0x888e) {
++		if (len <= HW_EAPOL_MAX && hw_eapol_in - hw_eapol_out < HW_EAPOL_SLOTS) {
++			unsigned slot = hw_eapol_in % HW_EAPOL_SLOTS;
++			for (uint32_t i = 0; i < len; i++) {
++				hw_eapol_q[slot][i] = f[i];
++			}
++			hw_eapol_len[slot] = (uint16_t)len;
++			hw_eapol_in++;
++		}
++		return;
++	}
++	if (hw_en0 && (hw_keyed || hw_open) && len <= HAKIOS_NET_FRAME_MAX) {
++		static uint8_t frame[HAKIOS_NET_FRAME_MAX];     /* (only the service thread drains) */
++		for (uint32_t i = 0; i < len; i++) {
++			frame[i] = f[i];
++		}
++		hakios_net_input(frame, len);
++	}
++}
++
++/* What the chip has put in the completion rings: control, then frames sent and frames come. */
++static void
++hw_drain(void)
++{
++	uint16_t w = hw_rd16(hw_tcm, hw_d2h_w);
++	for (unsigned left = 64; left > 0 && hw_cpl_r != w && w < 64 && hw_cpl_r < 64; left--) {
++		const volatile uint8_t *m = (const volatile uint8_t *)(hw_dma + HW_RING_CTRLCPL + hw_cpl_r * 24u + hw_rx_off);
++		uint32_t id = hw_get32(m + 4);
++		switch (m[0]) {
++		case MSG_FLOW_RING_CREATE_CMPLT:
++			hw_flow = hw_get16(m + 8) == 0 ? 2 : -1;
++			if (hw_flow < 0) {
++				printf("HEROLTE WIFI: flow ring %u refused, status %d\n", hw_get16(m + 10), (int16_t)hw_get16(m + 8));
++			}
++			break;
++		case MSG_FLOW_RING_DELETE_CMPLT:
++			hw_flow = 0;
++			break;
++		case MSG_IOCTL_CMPLT:
++			hw_resp_status = (int16_t)hw_get16(m + 8);
++			hw_resp_len = hw_get16(m + 12);
++			hw_resp_id = id;
++			hw_resp_seen = true;
++			break;
++		case MSG_WL_EVENT:
++			if (id >= 9 && id <= 16) {
++				uint32_t elen = hw_get16(m + 12);
++				if (elen > HW_CTRL_BUF - hw_rx_off) {
++					elen = HW_CTRL_BUF - hw_rx_off;
++				}
++				hw_event((const volatile uint8_t *)(hw_dma + HW_CTRL_BUFS + (id - 1) * HW_CTRL_BUF + hw_rx_off), (uint16_t)elen);
++				hw_submit(hw_fill_post, (void *)(uintptr_t)(id - 1));
++			}
++			break;
++		case 0xa:                       /* the request taken */
++			break;
++		default:
++			printf("HEROLTE WIFI: message %u from the chip, status %d\n", m[0], (int16_t)hw_get16(m + 8));
++			break;
++		}
++		hw_cpl_r = (uint16_t)((hw_cpl_r + 1) % 64);
++		hw_wr16(hw_tcm, hw_d2h_r, hw_cpl_r);
++		w = hw_rd16(hw_tcm, hw_d2h_w);
++	}
++	w = hw_rd16(hw_tcm, hw_d2h_w + 4);
++	for (unsigned left = 1024; left > 0 && hw_txcpl_r != w && w < 1024; left--) {
++		const volatile uint8_t *m = (const volatile uint8_t *)(hw_dma + HW_RING_TXCPL + hw_txcpl_r * 16u + hw_rx_off);
++		if (m[0] == MSG_TX_STATUS) {
++			if (hw_tx_done != hw_tx_next) {          /* a status nobody waits for must not wrap the count */
++				hw_tx_done++;
++			}
++			if (hw_get16(m + 8) != 0) {
++				printf("HEROLTE WIFI: frame %#x not sent, status %d\n", hw_get32(m + 4), (int16_t)hw_get16(m + 8));
++			}
++		}
++		hw_txcpl_r = (uint16_t)((hw_txcpl_r + 1) % 1024);
++		hw_wr16(hw_tcm, hw_d2h_r + 4, hw_txcpl_r);
++		w = hw_rd16(hw_tcm, hw_d2h_w + 4);
++	}
++	w = hw_rd16(hw_tcm, hw_d2h_w + 8);
++	for (unsigned left = 1024; left > 0 && hw_rxcpl_r != w && w < 1024; left--) {
++		const volatile uint8_t *m = (const volatile uint8_t *)(hw_dma + HW_RING_RXCPL + hw_rxcpl_r * 32u + hw_rx_off);
++		uint32_t id = hw_get32(m + 4);
++		if (m[0] == MSG_RX_CMPLT && id >= HW_RX_ID && id < HW_RX_ID + HW_RX_COUNT) {
++			uint32_t off = hw_get16(m + 16) ? hw_get16(m + 16) : hw_rx_off, len = hw_get16(m + 14);
++			if (!(hw_get16(m + 18) & 2) && off + len <= HW_FRAME) {        /* not 802.11 */
++				hw_frame((const volatile uint8_t *)(hw_dma + HW_RX_BUFS + (id - HW_RX_ID) * HW_FRAME + off), len);
++			}
++			hw_rx_post(id - HW_RX_ID);
++		}
++		hw_rxcpl_r = (uint16_t)((hw_rxcpl_r + 1) % 1024);
++		hw_wr16(hw_tcm, hw_d2h_r + 8, hw_rxcpl_r);
++		w = hw_rd16(hw_tcm, hw_d2h_w + 8);
++	}
++	hw_console(hw_console_at, &hw_console_done);
++}
++
++/*
++ * An ioctl: for a variable, the name and its data in the request buffer (brcmfmac's fwil.c), the answer copied to out.
++ * The firmware's own error, or -1 if it did not answer in two seconds.
++ */
++static int
++hw_ioctl(uint32_t cmd, const char *name, const void *in, uint32_t in_len, void *out, uint32_t out_len)
++{
++	volatile uint8_t *buf = (volatile uint8_t *)(hw_dma + HW_IOCTL_REQ);
++	uint32_t len = 0;
++	if (in_len > HW_CTRL_BUF || out_len > HW_CTRL_BUF || (name && strlen(name) > 64)) {
++		return -1;
++	}
++	if (name) {
++		for (const char *c = name; *c; c++) {
++			buf[len++] = (uint8_t)*c;
++		}
++		buf[len++] = 0;
++	}
++	for (uint32_t i = 0; i < in_len; i++) {
++		buf[len++] = ((const uint8_t *)in)[i];
++	}
++	uint32_t total = len > out_len ? len : out_len;
++	for (uint32_t i = len; i < total; i++) {
++		buf[i] = 0;
++	}
++	struct hw_req r = { .cmd = cmd, .in_len = (uint16_t)(total > 1518 ? 1518 : total), .out_len = (uint16_t)total };
++	hw_resp_seen = false;
++	if (!hw_submit(hw_fill_ioctl, &r)) {
++		return -1;
++	}
++	for (unsigned t = 0; t < 400 && !hw_resp_seen; t++) {
++		IOSleep(5);
++		hw_drain();
++	}
++	if (!hw_resp_seen) {
++		printf("HEROLTE WIFI: no answer to ioctl %u %s\n", cmd, name ? name : "");
++		return -1;
++	}
++	if (hw_resp_id >= 1 && hw_resp_id <= 8) {
++		const volatile uint8_t *resp = (const volatile uint8_t *)(hw_dma + HW_CTRL_BUFS + (hw_resp_id - 1) * HW_CTRL_BUF);
++		for (uint32_t i = 0; out && i < out_len && i < hw_resp_len; i++) {
++			((uint8_t *)out)[i] = resp[i];
++		}
++		hw_submit(hw_fill_post, (void *)(uintptr_t)(hw_resp_id - 1));
++	}
++	return hw_resp_status;
++}
++
++static int
++hw_setint(const char *name, uint32_t v)
++{
++	return hw_ioctl(WLC_SET_VAR, name, &v, 4, NULL, 0);
++}
++
++/*
++ * Fourth step, WPA2. Samsung's firmware has no supplicant of its own (sup_wpa answers -23, BCME_UNSUPPORTED: Android runs
++ * wpa_supplicant), so the 4-way handshake is ours, as wpa_supplicant's (IEEE 802.11-2016 12.7.6), and the keys go to the
++ * firmware as "wsec_key" (brcmfmac's cfg80211.c). The kernel has no SHA-1 or AES of its own: SHA-1 (FIPS 180-4), HMAC,
++ * PBKDF2 for the PMK, the PRF for the PTK and the AES key unwrap of the group key (RFC 3394) are here, each checked once
++ * against a known answer.
++ */
++struct hw_sha1 {
++	uint32_t h[5];
++	uint8_t block[64];
++	uint32_t used;
++	uint64_t bytes;
++};
++
++#define HW_ROL(x, n)    (((x) << (n)) | ((x) >> (32 - (n))))
++
++static void
++hw_sha1_block(uint32_t h[5], const uint8_t *p)
++{
++	uint32_t w[80], a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
++	for (unsigned i = 0; i < 16; i++) {
++		w[i] = hw_get32be(p + 4 * i);
++	}
++	for (unsigned i = 16; i < 80; i++) {
++		uint32_t x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
++		w[i] = HW_ROL(x, 1);
++	}
++	for (unsigned i = 0; i < 80; i++) {
++		uint32_t f, k;
++		if (i < 20) {
++			f = (b & c) | (~b & d);
++			k = 0x5a827999u;
++		} else if (i < 40) {
++			f = b ^ c ^ d;
++			k = 0x6ed9eba1u;
++		} else if (i < 60) {
++			f = (b & c) | (b & d) | (c & d);
++			k = 0x8f1bbcdcu;
++		} else {
++			f = b ^ c ^ d;
++			k = 0xca62c1d6u;
++		}
++		uint32_t t = HW_ROL(a, 5) + f + e + k + w[i];
++		e = d;
++		d = c;
++		c = HW_ROL(b, 30);
++		b = a;
++		a = t;
++	}
++	h[0] += a;
++	h[1] += b;
++	h[2] += c;
++	h[3] += d;
++	h[4] += e;
++}
++
++static void
++hw_sha1_init(struct hw_sha1 *s)
++{
++	static const uint32_t start[5] = { 0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u, 0xc3d2e1f0u };
++	memcpy(s->h, start, sizeof(start));
++	s->used = 0;
++	s->bytes = 0;
++}
++
++static void
++hw_sha1_update(struct hw_sha1 *s, const void *data, size_t len)
++{
++	const uint8_t *p = data;
++	s->bytes += len;
++	while (len > 0) {
++		size_t n = 64 - s->used < len ? 64 - s->used : len;
++		memcpy(s->block + s->used, p, n);
++		s->used += (uint32_t)n;
++		p += n;
++		len -= n;
++		if (s->used == 64) {
++			hw_sha1_block(s->h, s->block);
++			s->used = 0;
++		}
++	}
++}
++
++static void
++hw_sha1_final(struct hw_sha1 *s, uint8_t out[20])
++{
++	uint64_t bits = s->bytes * 8;
++	uint8_t pad = 0x80, zero = 0, len[8];
++	hw_sha1_update(s, &pad, 1);
++	while (s->used != 56) {
++		hw_sha1_update(s, &zero, 1);
++	}
++	for (unsigned i = 0; i < 8; i++) {
++		len[i] = (uint8_t)(bits >> (56 - 8 * i));
++	}
++	hw_sha1_update(s, len, 8);
++	for (unsigned i = 0; i < 20; i++) {
++		out[i] = (uint8_t)(s->h[i / 4] >> (24 - 8 * (i % 4)));
++	}
++}
++
++/* HMAC-SHA1 in two halves: the key's pads hashed once, the message into in, then hw_hmac_finish(). */
++struct hw_hmac {
++	struct hw_sha1 in, out;
++};
++
++static void
++hw_hmac_start(struct hw_hmac *m, const void *key, size_t len)
++{
++	uint8_t k[64] = { 0 }, pad[64];
++	if (len > 64) {
++		struct hw_sha1 s;
++		hw_sha1_init(&s);
++		hw_sha1_update(&s, key, len);
++		hw_sha1_final(&s, k);
++	} else {
++		memcpy(k, key, len);
++	}
++	for (unsigned i = 0; i < 64; i++) {
++		pad[i] = (uint8_t)(k[i] ^ 0x36);
++	}
++	hw_sha1_init(&m->in);
++	hw_sha1_update(&m->in, pad, 64);
++	for (unsigned i = 0; i < 64; i++) {
++		pad[i] = (uint8_t)(k[i] ^ 0x5c);
++	}
++	hw_sha1_init(&m->out);
++	hw_sha1_update(&m->out, pad, 64);
++	hw_wipe(k, sizeof(k));
++	hw_wipe(pad, sizeof(pad));
++}
++
++static void
++hw_hmac_finish(struct hw_hmac *m, uint8_t out[20])
++{
++	uint8_t inner[20];
++	hw_sha1_final(&m->in, inner);
++	hw_sha1_update(&m->out, inner, 20);
++	hw_sha1_final(&m->out, out);
++	hw_wipe(inner, sizeof(inner));
++	hw_wipe(m, sizeof(*m));
++}
++
++/* PBKDF2-HMAC-SHA1 of the passphrase, salted with the network's name, 4096 rounds, 32 bytes: the PMK. */
++static void
++hw_pmk(const char *pass, size_t plen, const char *ssid, size_t slen, uint8_t pmk[32])
++{
++	struct hw_hmac base, m;
++	hw_hmac_start(&base, pass, plen);
++	for (uint8_t block = 1; block <= 2; block++) {
++		uint8_t u[20], t[20], count[4] = { 0, 0, 0, block };
++		m = base;
++		hw_sha1_update(&m.in, ssid, slen);
++		hw_sha1_update(&m.in, count, 4);
++		hw_hmac_finish(&m, u);
++		memcpy(t, u, 20);
++		for (unsigned round = 1; round < 4096; round++) {
++			m = base;
++			hw_sha1_update(&m.in, u, 20);
++			hw_hmac_finish(&m, u);
++			for (unsigned i = 0; i < 20; i++) {
++				t[i] ^= u[i];
++			}
++		}
++		memcpy(pmk + 20 * (block - 1), t, block == 1 ? 20 : 12);
++		hw_wipe(t, sizeof(t));
++		hw_wipe(u, sizeof(u));
++	}
++	hw_wipe(&base, sizeof(base));
++	hw_wipe(&m, sizeof(m));
++}
++
++/* AES-128 decryption, byte by byte; the S-box made from its definition (the inverse in GF(2^8), then the affine map). */
++static uint8_t hw_sbox[256], hw_isbox[256];
++
++#define HW_ROL8(x, n)   ((uint8_t)(((x) << (n)) | ((x) >> (8 - (n)))))
++
++static uint8_t
++hw_xtime(uint8_t x)
++{
++	return (uint8_t)((x << 1) ^ ((x & 0x80) ? 0x1b : 0));
++}
++
++static uint8_t
++hw_gmul(uint8_t a, uint8_t b)
++{
++	uint8_t p = 0;
++	while (b) {
++		if (b & 1) {
++			p ^= a;
++		}
++		a = hw_xtime(a);
++		b >>= 1;
++	}
++	return p;
++}
++
++static void
++hw_aes_tables(void)
++{
++	uint8_t p = 1, q = 1;
++	if (hw_sbox[0] == 0x63) {
++		return;
++	}
++	do {
++		p = (uint8_t)(p ^ (uint8_t)(p << 1) ^ ((p & 0x80) ? 0x1b : 0));
++		q = (uint8_t)(q ^ (uint8_t)(q << 1));
++		q = (uint8_t)(q ^ (uint8_t)(q << 2));
++		q = (uint8_t)(q ^ (uint8_t)(q << 4));
++		if (q & 0x80) {
++			q ^= 0x09;
++		}
++		hw_sbox[p] = (uint8_t)(q ^ HW_ROL8(q, 1) ^ HW_ROL8(q, 2) ^ HW_ROL8(q, 3) ^ HW_ROL8(q, 4) ^ 0x63);
++	} while (p != 1);
++	hw_sbox[0] = 0x63;
++	for (unsigned i = 0; i < 256; i++) {
++		hw_isbox[hw_sbox[i]] = (uint8_t)i;
++	}
++}
++
++static void
++hw_aes_expand(const uint8_t key[16], uint8_t rk[176])
++{
++	uint8_t rcon = 1;
++	memcpy(rk, key, 16);
++	for (unsigned i = 16; i < 176; i += 4) {
++		uint8_t t[4] = { rk[i - 4], rk[i - 3], rk[i - 2], rk[i - 1] };
++		if (i % 16 == 0) {
++			uint8_t x = t[0];
++			t[0] = (uint8_t)(hw_sbox[t[1]] ^ rcon);
++			t[1] = hw_sbox[t[2]];
++			t[2] = hw_sbox[t[3]];
++			t[3] = hw_sbox[x];
++			rcon = hw_xtime(rcon);
++		}
++		for (unsigned k = 0; k < 4; k++) {
++			rk[i + k] = (uint8_t)(rk[i - 16 + k] ^ t[k]);
++		}
++	}
++}
++
++static void
++hw_aes_decrypt(const uint8_t rk[176], uint8_t s[16])
++{
++	uint8_t t[16];
++	for (unsigned i = 0; i < 16; i++) {
++		s[i] ^= rk[160 + i];
++	}
++	for (unsigned round = 9;; round--) {
++		for (unsigned r = 0; r < 4; r++) {              /* InvShiftRows */
++			for (unsigned c = 0; c < 4; c++) {
++				t[r + 4 * c] = s[r + 4 * ((c + 4 - r) % 4)];
++			}
++		}
++		for (unsigned i = 0; i < 16; i++) {             /* InvSubBytes, AddRoundKey */
++			s[i] = (uint8_t)(hw_isbox[t[i]] ^ rk[16 * round + i]);
++		}
++		if (round == 0) {
++			break;
++		}
++		for (unsigned c = 0; c < 4; c++) {              /* InvMixColumns */
++			uint8_t a0 = s[4 * c], a1 = s[4 * c + 1], a2 = s[4 * c + 2], a3 = s[4 * c + 3];
++			s[4 * c] = (uint8_t)(hw_gmul(a0, 14) ^ hw_gmul(a1, 11) ^ hw_gmul(a2, 13) ^ hw_gmul(a3, 9));
++			s[4 * c + 1] = (uint8_t)(hw_gmul(a0, 9) ^ hw_gmul(a1, 14) ^ hw_gmul(a2, 11) ^ hw_gmul(a3, 13));
++			s[4 * c + 2] = (uint8_t)(hw_gmul(a0, 13) ^ hw_gmul(a1, 9) ^ hw_gmul(a2, 14) ^ hw_gmul(a3, 11));
++			s[4 * c + 3] = (uint8_t)(hw_gmul(a0, 11) ^ hw_gmul(a1, 13) ^ hw_gmul(a2, 9) ^ hw_gmul(a3, 14));
++		}
++	}
++}
++
++/* RFC 3394: len bytes wrapped (a multiple of 8, at least 24) into len - 8 at out; false if the check value is wrong. */
++static bool
++hw_unwrap(const uint8_t kek[16], const uint8_t *in, uint32_t len, uint8_t *out)
++{
++	uint8_t a[8], b[16], rk[176];
++	uint32_t n = len / 8 - 1;
++	bool ok = true;
++	hw_aes_tables();
++	hw_aes_expand(kek, rk);
++	memcpy(a, in, 8);
++	memcpy(out, in + 8, len - 8);
++	for (unsigned j = 6; j-- > 0;) {
++		for (uint32_t i = n; i >= 1; i--) {
++			uint64_t t = (uint64_t)n * j + i;
++			memcpy(b, a, 8);
++			for (unsigned k = 0; k < 8; k++) {
++				b[7 - k] ^= (uint8_t)(t >> (8 * k));
++			}
++			memcpy(b + 8, out + 8 * (i - 1), 8);
++			hw_aes_decrypt(rk, b);
++			memcpy(a, b, 8);
++			memcpy(out + 8 * (i - 1), b + 8, 8);
++		}
++	}
++	for (unsigned k = 0; k < 8; k++) {
++		ok = ok && a[k] == 0xa6;
++	}
++	hw_wipe(rk, sizeof(rk));
++	hw_wipe(b, sizeof(b));
++	return ok;
++}
++
++/* IEEE 802.11-2016 J.4.2 (PBKDF2) and RFC 3394 4.1 (the unwrap) */
++static bool
++hw_crypto_check(void)
++{
++	static const uint8_t psk[8] = { 0xf4, 0x2c, 0x6f, 0xc5, 0x2d, 0xf0, 0xeb, 0xef };
++	static const uint8_t wrapped[24] = { 0x1f, 0xa6, 0x8b, 0x0a, 0x81, 0x12, 0xb4, 0x47, 0xae, 0xf3, 0x4b, 0xd8,
++		                             0xfb, 0x5a, 0x7b, 0x82, 0x9d, 0x3e, 0x86, 0x23, 0x71, 0xd2, 0xcf, 0xe5 };
++	uint8_t kek[16], key[16], pmk[32];
++	bool unwrap, pbkdf2;
++	for (unsigned i = 0; i < 16; i++) {
++		kek[i] = (uint8_t)i;
++	}
++	unwrap = hw_unwrap(kek, wrapped, sizeof(wrapped), key);
++	for (unsigned i = 0; i < 16; i++) {
++		unwrap = unwrap && key[i] == (uint8_t)(i * 0x11);
++	}
++	hw_pmk("password", 8, "IEEE", 4, pmk);
++	pbkdf2 = memcmp(pmk, psk, sizeof(psk)) == 0;
++	printf("HEROLTE WIFI: crypto check: PBKDF2 %s, AES key unwrap %s\n", pbkdf2 ? "ok" : "WRONG", unwrap ? "ok" : "WRONG");
++	return pbkdf2 && unwrap;
++}
++
++static uint8_t hw_pmk_key[32], hw_ptk[48], hw_anonce[32], hw_snonce[32], hw_replay[8], hw_rsn[22];
++static uint8_t hw_gtk[32], hw_gtk_rsc[6], hw_group;
++static uint32_t hw_gtk_len, hw_gtk_id, hw_install_after;
++static bool hw_have_ptk;
++static int hw_install;                          /* 1: PTK and GTK once the 4th message has left, 2: the GTK alone */
++static uint64_t hw_install_since;
++
++/* The PRF of 802.11 with SHA-1, 384 bits: KCK, KEK and TK. */
++static void
++hw_derive_ptk(void)
++{
++	static const char label[] = "Pairwise key expansion";
++	uint8_t data[76], out[20];
++	bool mac_first = memcmp(hw_bssid, hw_mac, 6) < 0, nonce_first = memcmp(hw_anonce, hw_snonce, 32) < 0;
++	memcpy(data, mac_first ? hw_bssid : hw_mac, 6);
++	memcpy(data + 6, mac_first ? hw_mac : hw_bssid, 6);
++	memcpy(data + 12, nonce_first ? hw_anonce : hw_snonce, 32);
++	memcpy(data + 44, nonce_first ? hw_snonce : hw_anonce, 32);
++	for (uint8_t i = 0; i < 3; i++) {
++		struct hw_hmac m;
++		hw_hmac_start(&m, hw_pmk_key, 32);
++		hw_sha1_update(&m.in, label, sizeof(label));    /* with its terminating zero, the PRF's separator */
++		hw_sha1_update(&m.in, data, sizeof(data));
++		hw_sha1_update(&m.in, &i, 1);
++		hw_hmac_finish(&m, out);
++		memcpy(hw_ptk + 20 * i, out, i < 2 ? 20 : 8);
++	}
++	hw_wipe(out, sizeof(out));
++}
++
++static bool
++hw_flow_open(void)
++{
++	if (hw_flow == 2) {
++		return true;
++	}
++	hw_wr16(hw_tcm, hw_h2d_w + HW_FLOW_ID * 4, 0);
++	hw_wr16(hw_tcm, hw_h2d_r + HW_FLOW_ID * 4, 0);
++	hw_flow_w = 0;
++	hw_flow = 1;
++	if (!hw_submit(hw_fill_flow, NULL)) {
++		return false;
++	}
++	for (unsigned t = 0; t < 400 && hw_flow == 1; t++) {
++		IOSleep(5);
++		hw_drain();
++	}
++	printf("HEROLTE WIFI: flow ring %u: %s\n", HW_FLOW_ID, hw_flow == 2 ? "open" : hw_flow == 1 ? "no answer" : "refused");
++	return hw_flow == 2;
++}
++
++/* An EAPOL-Key frame to the access point, its MIC made with the KCK. */
++static void
++hw_eapol_send(uint16_t info, const uint8_t *nonce, const uint8_t *data, uint16_t dlen)
++{
++	uint8_t f[14 + 99 + sizeof(hw_rsn)] = { 0 }, mic[20];
++	uint8_t *e = f + 14;
++	uint16_t body = (uint16_t)(95 + dlen);
++	struct hw_hmac m;
++	memcpy(f, hw_bssid, 6);
++	memcpy(f + 6, hw_mac, 6);
++	f[12] = 0x88;
++	f[13] = 0x8e;
++	e[0] = 1;                                               /* 802.1X-2001, as wpa_supplicant */
++	e[1] = 3;                                               /* EAPOL-Key */
++	e[2] = (uint8_t)(body >> 8);
++	e[3] = (uint8_t)body;
++	e[4] = 2;                                               /* RSN */
++	e[5] = (uint8_t)(info >> 8);
++	e[6] = (uint8_t)info;
++	memcpy(e + 9, hw_replay, 8);
++	if (nonce) {
++		memcpy(e + 17, nonce, 32);
++	}
++	e[97] = (uint8_t)(dlen >> 8);
++	e[98] = (uint8_t)dlen;
++	if (dlen) {
++		memcpy(e + 99, data, dlen);
++	}
++	hw_hmac_start(&m, hw_ptk, 16);
++	hw_sha1_update(&m.in, e, 4u + body);
++	hw_hmac_finish(&m, mic);
++	memcpy(e + 81, mic, 16);
++	if (!hw_tx(f, 14u + 4u + body)) {
++		printf("HEROLTE WIFI: EAPOL frame not sent\n");
++	}
++}
++
++/* One EAPOL-Key frame from the access point: messages 1 and 3 of the 4-way handshake, or 1 of the group key's. */
++static void
++hw_eapol(const uint8_t *f, uint32_t len)
++{
++	static uint8_t copy[HW_EAPOL_MAX];
++	const uint8_t *e = f + 14;
++	uint8_t kd[256], mic[20];
++	uint32_t kdlen = 0;
++	if (len < 14 + 99 || e[1] != 3 || e[4] != 2) {
++		return;
++	}
++	uint32_t elen = 4u + hw_get16be(e + 2);
++	uint16_t info = hw_get16be(e + 5), dlen = hw_get16be(e + 97);
++	bool pairwise = (info & 0x8) != 0;
++	if (14 + elen > len || 99u + dlen > elen) {
++		printf("HEROLTE WIFI: an EAPOL-Key frame shorter than it says\n");
++		return;
++	}
++	if ((info & 7) != 2) {
++		printf("HEROLTE WIFI: EAPOL-Key descriptor version %u, not 2 (HMAC-SHA1 and AES)\n", info & 7);
++		return;
++	}
++	if (!(info & 0x80)) {                                   /* not from the authenticator */
++		return;
++	}
++	if (pairwise && !(info & 0x100)) {                      /* message 1: a fresh start */
++		memcpy(hw_bssid, f + 6, 6);
++		memcpy(hw_anonce, e + 17, 32);
++		memcpy(hw_replay, e + 9, 8);
++		read_random(hw_snonce, sizeof(hw_snonce));
++		hw_derive_ptk();
++		hw_have_ptk = true;
++		hw_install = 0;
++		if (hw_flow_open()) {
++			hw_eapol_send(0x010a, hw_snonce, hw_rsn, sizeof(hw_rsn));    /* pairwise, MIC; our RSN element */
++			printf("HEROLTE WIFI: handshake 1/4 from %02x:%02x:%02x:%02x:%02x:%02x, 2/4 sent\n",
++			    hw_bssid[0], hw_bssid[1], hw_bssid[2], hw_bssid[3], hw_bssid[4], hw_bssid[5]);
++		}
++		return;
++	}
++	if (!(info & 0x100) || !hw_have_ptk) {
++		return;
++	}
++	if (memcmp(e + 9, hw_replay, 8) <= 0) {
++		printf("HEROLTE WIFI: EAPOL-Key with an old replay counter, dropped\n");
++		return;
++	}
++	memcpy(copy, e, elen);
++	memset(copy + 81, 0, 16);
++	struct hw_hmac m;
++	hw_hmac_start(&m, hw_ptk, 16);
++	hw_sha1_update(&m.in, copy, elen);
++	hw_hmac_finish(&m, mic);
++	if (memcmp(mic, e + 81, 16) != 0) {
++		printf("HEROLTE WIFI: handshake %s: the MIC does not match (a wrong passphrase?)\n", pairwise ? "3/4" : "group 1/2");
++		hw_mic_bad++;
++		return;
++	}
++	memcpy(hw_replay, e + 9, 8);
++	if (pairwise && memcmp(e + 17, hw_anonce, 32) != 0) {
++		printf("HEROLTE WIFI: handshake 3/4 with another ANonce, dropped\n");
++		return;
++	}
++	if (info & 0x1000) {                                    /* the key data, wrapped with the KEK */
++		if (dlen < 24 || dlen % 8 || dlen - 8u > sizeof(kd) || !hw_unwrap(hw_ptk + 16, e + 99, dlen, kd)) {
++			printf("HEROLTE WIFI: the key data (%u bytes) does not unwrap\n", dlen);
++			return;
++		}
++		kdlen = dlen - 8u;
++	}
++	hw_gtk_len = 0;
++	for (uint32_t i = 0; i + 2 <= kdlen && i + 2u + kd[i + 1] <= kdlen; i += 2u + kd[i + 1]) {
++		const uint8_t *k = kd + i;
++		/* the GTK KDE: 00-0f-ac:1, the key's index, a reserved byte, the key */
++		if (k[0] == 0xdd && k[1] >= 6 + 16 && k[1] - 6u <= sizeof(hw_gtk) && k[2] == 0x00 && k[3] == 0x0f && k[4] == 0xac && k[5] == 1) {
++			hw_gtk_id = k[6] & 3u;
++			hw_gtk_len = k[1] - 6u;
++			memcpy(hw_gtk, k + 8, hw_gtk_len);
++		}
++	}
++	hw_wipe(kd, sizeof(kd));
++	memcpy(hw_gtk_rsc, e + 65, 6);
++	if (pairwise) {
++		hw_eapol_send(0x030a, NULL, NULL, 0);           /* pairwise, MIC, secure */
++		hw_install = 1;
++	} else {
++		hw_eapol_send(0x0302, NULL, NULL, 0);           /* MIC, secure */
++		hw_install = 2;
++	}
++	hw_install_after = hw_tx_next;
++	hw_install_since = mach_absolute_time();
++	printf("HEROLTE WIFI: handshake %s, group key %u of %u bytes; %s sent\n", pairwise ? "3/4" : "group 1/2", hw_gtk_id, hw_gtk_len,
++	    pairwise ? "4/4" : "group 2/2");
++}
++
++/* struct brcmf_wsec_key_le, as "wsec_key": a pairwise key for the access point's address, or a group key with its RSC */
++static int
++hw_key(uint32_t index, const uint8_t *key, uint32_t len, const uint8_t *ea, const uint8_t *rsc, uint32_t algo)
++{
++	uint8_t k[164] = { 0 };
++	hw_put32(k, index);
++	hw_put32(k + 4, len);
++	memcpy(k + 8, key, len);
++	if (algo == ALGO_TKIP && len == 32) {                   /* brcmfmac swaps the MIC keys of a station */
++		uint8_t x[8];
++		memcpy(x, k + 8 + 24, 8);
++		memcpy(k + 8 + 24, k + 8 + 16, 8);
++		memcpy(k + 8 + 16, x, 8);
++	}
++	hw_put32(k + 112, algo);
++	hw_put32(k + 116, ea ? 0 : 2);                          /* BRCMF_PRIMARY_KEY for the group's */
++	if (rsc) {
++		hw_put32(k + 132, 1);
++		hw_put32(k + 140, ((uint32_t)rsc[5] << 24) | ((uint32_t)rsc[4] << 16) | ((uint32_t)rsc[3] << 8) | rsc[2]);
++		hw_put16(k + 144, (uint16_t)((rsc[1] << 8) | rsc[0]));
++	}
++	if (ea) {
++		memcpy(k + 156, ea, 6);
++	}
++	int err = hw_ioctl(WLC_SET_VAR, "wsec_key", k, sizeof(k), NULL, 0);
++	hw_wipe(k, sizeof(k));
++	volatile uint8_t *req = (volatile uint8_t *)(hw_dma + HW_IOCTL_REQ);
++	for (unsigned i = 0; i < 9 + sizeof(k); i++) {
++		req[i] = 0;
++	}
++	return err;
++}
++
++/* The keys of the last handshake, once its last message has left (so it does not go out encrypted), or after 300 ms. */
++static void
++hw_keys(void)
++{
++	uint64_t ns = 0;
++	if (hw_install == 0) {
++		return;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - hw_install_since, &ns);
++	if (hw_tx_done < hw_install_after && ns < 300000000ull) {
++		return;
++	}
++	int ptk = 0, gtk = -1;
++	if (hw_install == 1) {
++		ptk = hw_key(0, hw_ptk + 32, 16, hw_bssid, NULL, ALGO_AES_CCM);
++	}
++	if (hw_gtk_len) {
++		gtk = hw_key(hw_gtk_id, hw_gtk, hw_gtk_len, NULL, hw_gtk_rsc, hw_group == 2 ? ALGO_TKIP : ALGO_AES_CCM);
++	}
++	printf("HEROLTE WIFI: keys: pairwise %d, group %d (index %u)%s\n", ptk, gtk, hw_gtk_id, hw_tx_done < hw_install_after ? ", the last frame not confirmed sent" : "");
++	if (hw_install == 1 && ptk == 0 && gtk == 0) {
++		hw_keyed = true;
++	}
++	hw_install = 0;
++}
++
++/*
++ * en0 for iOS (herowifi=3). hakios.net.c makes the interface (Ethernet to the rest of the kernel, Wi-Fi by its subfamily
++ * and, through hakios.wlan.cpp, by its registry entries); hakios.sta.c and hakios.apple80211.c answer wifid's scans and
++ * joins. What is here is this radio under them: the link behind en0 (sys/hakios.net.h) and the station (sys/hakios.sta.h).
++ */
++
++/* Frames from the network stack come on whatever thread sends them: into a queue, which the service thread empties. */
++#define HW_TXQ          128u
++struct hw_txq_frame {
++	uint16_t length;
++	uint8_t bytes[HAKIOS_NET_FRAME_MAX];
++};
++static LCK_MTX_DECLARE(hw_txq_lock, &hw_lock_group);
++static struct hw_txq_frame *hw_txq;
++static uint32_t hw_txq_in, hw_txq_out;
++
++static bool
++hw_link_transmit(mbuf_t packet, size_t length)
++{
++	bool queued = false;
++	lck_mtx_lock(&hw_txq_lock);
++	if (hw_txq != NULL && length <= HAKIOS_NET_FRAME_MAX && hw_txq_in - hw_txq_out < HW_TXQ) {
++		struct hw_txq_frame *f = &hw_txq[hw_txq_in % HW_TXQ];
++		if (mbuf_copydata(packet, 0, length, f->bytes) == 0) {
++			f->length = (uint16_t)length;
++			hw_txq_in++;
++			queued = true;
++		}
++	}
++	lck_mtx_unlock(&hw_txq_lock);
++	return queued;
++}
++
++static struct hakios_net_link hw_net_link = {
++	.name = "the BCM4359",
++	.unit = 0,
++	.wireless = true,
++	.transmit = hw_link_transmit,
++};
++
++/* struct msgbuf_tx_flowring_delete_req */
++static void
++hw_fill_flow_delete(volatile uint8_t *item, __unused void *arg)
++{
++	item[0] = MSG_FLOW_RING_DELETE;
++	hw_put16(item + 8, HW_FLOW_ID);
++}
++
++/* Off the network: brcmf_link_down()'s disassociation, the flow ring away, the keys forgotten. Under hw_lock. */
++static void
++hw_leave_locked(void)
++{
++	uint8_t scb[12] = { 3 };                                /* struct brcmf_scb_val_le: WLAN_REASON_DEAUTH_LEAVING */
++	(void)hw_ioctl(WLC_DISASSOC, NULL, scb, sizeof(scb), NULL, 0);
++	if (hw_flow == 2 && hw_submit(hw_fill_flow_delete, NULL)) {
++		for (unsigned t = 0; t < 200 && hw_flow == 2; t++) {
++			IOSleep(5);
++			hw_drain();
++		}
++	}
++	hw_flow = 0;
++	hw_tx_done = hw_tx_next;                                /* what was in the ring is not coming back */
++	hw_link = hw_keyed = hw_have_ptk = hw_open = false;
++	hw_install = 0;
++	hw_wipe(hw_pmk_key, sizeof(hw_pmk_key));
++	hw_wipe(hw_ptk, sizeof(hw_ptk));
++	hw_wipe(hw_gtk, sizeof(hw_gtk));
++	hw_gtk_len = 0;
++	if (hw_phase != HAKIOS_STA_OFF) {
++		hw_phase = HAKIOS_STA_IDLE;
++	}
++	if (hw_en0) {
++		hakios_net_link_state(false);
++	}
++}
++
++static int
++hw_sta_power(bool on)
++{
++	uint32_t one = 1;
++	lck_mtx_lock(&hw_lock);
++	if (!on && hw_phase >= HAKIOS_STA_JOINING) {
++		hw_leave_locked();
++	}
++	int err = hw_ioctl(on ? WLC_UP : WLC_DOWN, NULL, &one, 4, NULL, 0);
++	if (err == 0) {
++		hw_phase = on ? HAKIOS_STA_IDLE : HAKIOS_STA_OFF;
++	}
++	lck_mtx_unlock(&hw_lock);
++	printf("HEROLTE WIFI: the radio %s: %d\n", on ? "on" : "off", err);
++	return err == 0 ? 0 : EIO;
++}
++
++/* brcmf_escan_params_le, version 1: every channel (the radio's own times), a name if one is asked for. */
++static int
++hw_sta_scan(const struct hakios_sta_scan *what)
++{
++	uint8_t escan[72] = { 0 };
++	uint32_t v = 1, minus = 0xffffffffu, slen = what->ssid_length <= 32 ? what->ssid_length : 0;
++	uint16_t action = 1, sync = 0x1234;
++	memcpy(escan, &v, 4);
++	memcpy(escan + 4, &action, 2);
++	memcpy(escan + 6, &sync, 2);
++	memcpy(escan + 8, &slen, 4);
++	memcpy(escan + 12, what->ssid, slen);
++	memset(escan + 8 + 36, 0xff, 6);                        /* bssid: broadcast */
++	escan[8 + 42] = 2;                                      /* bss_type: any */
++	escan[8 + 43] = what->passive ? 1 : 0;
++	for (unsigned i = 0; i < 4; i++) {
++		memcpy(escan + 8 + 44 + i * 4, &minus, 4);
++	}
++	lck_mtx_lock(&hw_lock);
++	if (hw_phase == HAKIOS_STA_OFF) {
++		lck_mtx_unlock(&hw_lock);
++		return ENETDOWN;
++	}
++	hw_heard_count = 0;
++	hw_scan_done = false;
++	if (hw_phase == HAKIOS_STA_IDLE) {
++		hw_phase = HAKIOS_STA_SCANNING;
++	}
++	int err = hw_ioctl(WLC_SET_VAR, "escan", escan, sizeof(escan), NULL, 0);
++	lck_mtx_unlock(&hw_lock);
++	for (unsigned t = 0; err == 0 && t < 800 && !hw_scan_done; t++) {
++		IOSleep(10);
++	}
++	lck_mtx_lock(&hw_lock);
++	if (hw_phase == HAKIOS_STA_SCANNING) {
++		hw_phase = HAKIOS_STA_IDLE;
++	}
++	lck_mtx_unlock(&hw_lock);
++	return err == 0 ? 0 : EIO;
++}
++
++static void
++hw_sta_heard(void (*each)(const struct hakios_sta_bss *bss, void *context), void *context)
++{
++	for (unsigned i = 0; i < hw_heard_count; i++) {
++		each(&hw_heard[i], context);
++	}
++}
++
++/*
++ * brcmf_cfg80211_connect() as wpa_supplicant drives it: WPA2-PSK with our RSN element (or an open network), the handshake
++ * ours. Returns when the keys are in (0), the passphrase is wrong (EAUTH: message 3's MIC does not match), or after 20 s.
++ */
++static int
++hw_sta_join(const struct hakios_sta_join *what)
++{
++	const struct hakios_sta_bss *found = NULL;
++	bool open = what->security == HAKIOS_STA_OPEN, any_bssid = true;
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	int error = 0;
++	for (unsigned k = 0; k < 6; k++) {
++		any_bssid = any_bssid && what->bssid[k] == 0;
++	}
++	if (what->ssid_length > 32 || what->passphrase_length > sizeof(what->passphrase)) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&hw_lock);
++	if (hw_phase == HAKIOS_STA_OFF) {
++		lck_mtx_unlock(&hw_lock);
++		return ENETDOWN;
++	}
++	if (hw_phase >= HAKIOS_STA_JOINING) {
++		hw_leave_locked();
++	}
++	/* the access point of that name heard best, or the one asked for */
++	for (unsigned i = 0; i < hw_heard_count; i++) {
++		const struct hakios_sta_bss *b = &hw_heard[i];
++		if (b->ssid_length == what->ssid_length && memcmp(b->ssid, what->ssid, what->ssid_length) == 0 &&
++		    (any_bssid || memcmp(b->bssid, what->bssid, 6) == 0) && (found == NULL || b->rssi > found->rssi)) {
++			found = b;
++		}
++	}
++	memset(&hw_target, 0, sizeof(hw_target));
++	if (found != NULL) {
++		hw_target = *found;
++	} else {
++		hw_target.ssid_length = what->ssid_length;
++		memcpy(hw_target.ssid, what->ssid, what->ssid_length);
++	}
++	uint8_t group = found != NULL ? hw_bss_group(found) : 0xff;
++	hw_group = group == 2 ? 2 : 4;
++	int ie = 0;
++	if (!open) {
++		static const uint8_t rsn[sizeof(hw_rsn)] = { 0x30, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0 };
++		memcpy(hw_rsn, rsn, sizeof(rsn));
++		hw_rsn[7] = hw_group;
++		if (what->passphrase_length != 0) {
++			hw_pmk((const char *)what->passphrase, what->passphrase_length, (const char *)what->ssid, what->ssid_length, hw_pmk_key);
++		} else {
++			memcpy(hw_pmk_key, what->pmk, sizeof(hw_pmk_key));
++		}
++		ie = hw_ioctl(WLC_SET_VAR, "wpaie", hw_rsn, sizeof(hw_rsn), NULL, 0);
++	}
++	uint32_t one = 1;
++	int infra = hw_ioctl(WLC_SET_INFRA, NULL, &one, 4, NULL, 0);
++	int wpa = hw_setint("wpa_auth", open ? 0 : 0x80);      /* WPA2_AUTH_PSK */
++	int auth = hw_setint("auth", 0);                        /* open system */
++	int wsec = hw_setint("wsec", open ? 0 : hw_group == 2 ? 6 : 4);        /* AES, and TKIP for the group */
++	int mfp = hw_setint("mfp", 0);
++
++	/* brcmf_join_params, the SSID alone: any BSSID, any channel */
++	uint8_t join_params[4 + 32] = { 0 };
++	uint32_t sl = what->ssid_length;
++	memcpy(join_params, &sl, 4);
++	memcpy(join_params + 4, what->ssid, what->ssid_length);
++	hw_link = hw_keyed = hw_have_ptk = false;
++	hw_joined = 0;
++	hw_install = 0;
++	hw_mic_bad = 0;
++	hw_open = open;
++	hw_phase = HAKIOS_STA_JOINING;
++	int ssid_err = hw_ioctl(WLC_SET_SSID, NULL, join_params, sizeof(join_params), NULL, 0);
++	printf("HEROLTE WIFI: joining a network of %u bytes, %s, %s (group cipher %u); wpaie %d, infra %d, wpa_auth %d, auth %d, wsec %d, "
++	    "mfp %d, set_ssid %d\n", what->ssid_length, open ? "open" : "WPA2", found ? "heard by the last scan" : "not heard by the last scan",
++	    group, ie, infra, wpa, auth, wsec, mfp, ssid_err);
++	lck_mtx_unlock(&hw_lock);
++
++	/* the service thread does the handshake */
++	for (unsigned t = 0; ssid_err == 0 && t < 2000 && !(hw_link && (open || hw_keyed)) && hw_mic_bad < 2 && hw_joined >= 0; t++) {
++		IOSleep(10);
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	lck_mtx_lock(&hw_lock);
++	if (ssid_err == 0 && hw_link && (open || hw_keyed)) {
++		uint8_t rssi[12] = { 0 }, bssid[6] = { 0 };
++		hw_phase = HAKIOS_STA_JOINED;
++		if (hw_ioctl(WLC_GET_BSSID, NULL, NULL, 0, bssid, sizeof(bssid)) == 0) {
++			memcpy(hw_target.bssid, bssid, 6);
++		}
++		if (open) {
++			/* no handshake comes to make the flow ring: without this an open network sends nothing */
++			memcpy(hw_bssid, hw_target.bssid, 6);
++			(void)hw_flow_open();
++		}
++		if (hw_ioctl(WLC_GET_RSSI, NULL, NULL, 0, rssi, sizeof(rssi)) == 0 && (int32_t)hw_get32(rssi) < 0) {
++			hw_target.rssi = (int16_t)(int32_t)hw_get32(rssi);
++		}
++		printf("HEROLTE WIFI: CONNECTED in %llu ms: %02x:%02x:%02x:%02x:%02x:%02x, %d dBm; en0's link up\n", (unsigned long long)(ns / 1000000),
++		    bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5], hw_target.rssi);
++		if (hw_en0) {
++			hakios_net_link_state(true);
++		}
++		/* PM_FAST, as Android leaves it: the radio sleeps between beacons when nothing moves */
++		uint32_t pm = 2;
++		printf("HEROLTE WIFI: power save: %d\n", hw_ioctl(WLC_SET_PM, NULL, &pm, 4, NULL, 0));
++	} else {
++		error = hw_mic_bad >= 2 ? EAUTH : ETIMEDOUT;
++		printf("HEROLTE WIFI: not connected after %llu ms: link %d, keys %d, join %d, wrong MICs %u\n", (unsigned long long)(ns / 1000000), hw_link, hw_keyed,
++		    hw_joined, hw_mic_bad);
++		hw_leave_locked();
++	}
++	lck_mtx_unlock(&hw_lock);
++	return error;
++}
++
++static int
++hw_sta_leave(void)
++{
++	lck_mtx_lock(&hw_lock);
++	if (hw_phase >= HAKIOS_STA_JOINING) {
++		printf("HEROLTE WIFI: leaving the network\n");
++	}
++	hw_leave_locked();
++	lck_mtx_unlock(&hw_lock);
++	return 0;
++}
++
++/* On any thread, without sleeping: what is known now. */
++static void
++hw_sta_state(struct hakios_sta_state *state)
++{
++	state->phase = hw_phase;
++	state->bss = hw_target;
++	state->last_error = 0;
++}
++
++/* What the radio may tune to: 2.4 GHz 1-13, 5 GHz UNII-1 to 3, the radar channels only listened on. */
++static unsigned
++hw_sta_channels(struct hakios_sta_channel *out, unsigned most)
++{
++	static const uint16_t five[] = { 36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 149, 153,
++		                         157, 161, 165 };
++	unsigned n = 0;
++	for (unsigned c = 1; c <= 13 && n < most; c++) {
++		out[n].frequency = (uint16_t)(2407 + 5 * c);
++		out[n++].flags = 0;
++	}
++	for (unsigned i = 0; i < sizeof(five) / sizeof(five[0]) && n < most; i++) {
++		out[n].frequency = (uint16_t)(5000 + 5 * five[i]);
++		out[n++].flags = (uint16_t)(five[i] >= 52 && five[i] <= 144 ? HAKIOS_STA_CHANNEL_PASSIVE | HAKIOS_STA_CHANNEL_RADAR : 0);
++	}
++	return n;
++}
++
++static struct hakios_sta_ops hw_sta_ops = {
++	.power = hw_sta_power,
++	.scan = hw_sta_scan,
++	.heard = hw_sta_heard,
++	.join = hw_sta_join,
++	.leave = hw_sta_leave,
++	.state = hw_sta_state,
++	.channels = hw_sta_channels,
++};
++
++/*
++ * The service thread: the chip looked at every millisecond while frames move and every 5 when they do not; the handshakes
++ * (and the group key's renewals), en0's frames out. A link that goes and does not come back in 10 s (the firmware joins
++ * again by itself after a deauthentication) is said to be lost: wifid joins again.
++ */
++/* One turn of the service thread; how many milliseconds to sleep after it. */
++static uint32_t
++hw_service_once(void)
++{
++	static uint64_t down_since;
++	static unsigned quiet;
++	bool lost = false;
++	lck_mtx_lock(&hw_lock);
++	uint32_t before = hw_rx_frames + hw_tx_next;
++	hw_drain();
++	for (unsigned left = HW_EAPOL_SLOTS; left > 0 && hw_eapol_out != hw_eapol_in; left--, hw_eapol_out++) {
++		unsigned slot = hw_eapol_out % HW_EAPOL_SLOTS;
++		hw_eapol(hw_eapol_q[slot], hw_eapol_len[slot]);
++	}
++	hw_keys();
++	while (hw_txq_out != hw_txq_in) {
++		struct hw_txq_frame *f = &hw_txq[hw_txq_out % HW_TXQ];
++		if (hw_phase == HAKIOS_STA_JOINED && (hw_keyed || hw_open) && f->length >= 14 && f->length <= HW_FRAME &&
++		    !hw_tx(f->bytes, f->length)) {
++			break;                                  /* full: the next time round */
++		}
++		lck_mtx_lock(&hw_txq_lock);
++		hw_txq_out++;                           /* sent, or dropped while there is no network */
++		lck_mtx_unlock(&hw_txq_lock);
++	}
++	if (hw_phase == HAKIOS_STA_JOINED) {
++		uint64_t now = mach_absolute_time(), ns = 0;
++		bool up = hw_link && (hw_keyed || hw_open);
++		if (!up && down_since == 0) {
++			down_since = now;
++			printf("HEROLTE WIFI: the link is gone; the firmware tries again\n");
++			if (hw_en0) {
++				hakios_net_link_state(false);
++			}
++		} else if (up && down_since != 0) {
++			down_since = 0;
++			printf("HEROLTE WIFI: the link is back\n");
++			if (hw_en0) {
++				hakios_net_link_state(true);
++			}
++		} else if (!up) {
++			absolutetime_to_nanoseconds(now - down_since, &ns);
++			if (ns > 10000000000ull) {
++				printf("HEROLTE WIFI: the link did not come back in 10 s: the network is lost\n");
++				hw_leave_locked();
++				down_since = 0;
++				lost = true;
++			}
++		}
++	} else {
++		down_since = 0;
++	}
++	bool moving = hw_rx_frames + hw_tx_next != before || hw_txq_out != hw_txq_in;
++	bool settled = hw_phase == HAKIOS_STA_JOINED || hw_phase == HAKIOS_STA_IDLE || hw_phase == HAKIOS_STA_OFF;
++	quiet = moving ? 0 : quiet + 1;
++	lck_mtx_unlock(&hw_lock);
++	if (lost) {
++		hakios_sta_lost(ECONNRESET);
++	}
++	/* 1 ms while frames move, 5 for a second after, then 20: the chip's PCIe reads cost the CPU too */
++	return moving ? 1 : quiet < 200 || !settled ? 5 : 20;
++}
++
++static void
++hw_service(__unused void *arg, __unused wait_result_t wr)
++{
++	for (;;) {
++		IOSleep(hw_service_once());
++	}
++}
++
++/*
++ * The network of the drop zone's wifi/network.txt (its name on the first line, its passphrase on the second; the passphrase
++ * is not logged), joined at once and whenever the radio comes back on, until iOS asks for another (sweet_sta.c's standing
++ * network).
++ */
++static void
++hw_standing(void)
++{
++	static char text[256];
++	static struct hakios_sta_join join;
++	uint32_t n = hw_read_file(HW_FILES "network.txt", text, sizeof(text) - 1);
++	if (n == 0) {
++		printf("HEROLTE WIFI: no wifi/network.txt: iOS chooses the network\n");
++		return;
++	}
++	text[n] = 0;
++	char *c = text, *line[2] = { NULL, NULL };
++	if (n >= 3 && (uint8_t)c[0] == 0xef && (uint8_t)c[1] == 0xbb && (uint8_t)c[2] == 0xbf) {
++		c += 3;                                         /* the byte order mark Notepad may write */
++	}
++	for (unsigned k = 0; *c && k < 2; k++) {
++		line[k] = c;
++		while (*c && *c != '\r' && *c != '\n') {
++			c++;
++		}
++		while (*c == '\r' || *c == '\n') {
++			*c++ = 0;
++		}
++	}
++	size_t slen = line[0] ? strlen(line[0]) : 0, plen = line[1] ? strlen(line[1]) : 0;
++	if (slen == 0 || slen > 32 || (plen != 0 && (plen < 8 || plen > 63))) {
++		printf("HEROLTE WIFI: wifi/network.txt: wanted a name of 1-32 bytes, then a passphrase of 8-63 (or none)\n");
++	} else {
++		memset(&join, 0, sizeof(join));
++		join.ssid_length = (uint8_t)slen;
++		memcpy(join.ssid, line[0], slen);
++		join.security = plen ? HAKIOS_STA_WPA2_PSK : HAKIOS_STA_OPEN;
++		join.passphrase_length = (uint8_t)plen;
++		memcpy(join.passphrase, line[1] ? line[1] : "", plen);
++		printf("HEROLTE WIFI: the standing network (%s): %d\n", plen ? "WPA2" : "open", hakios_sta_ask_join_standing(&join));
++		hw_wipe(&join, sizeof(join));
++	}
++	hw_wipe(text, sizeof(text));
++}
++
++/* The firmware is up: the station is offered to iOS, and the chip has a thread of its own from now on. */
++static void
++hw_station_start(void)
++{
++	thread_t thread;
++	uint8_t mask[16] = { 0 };
++	int err = hw_ioctl(WLC_GET_VAR, "event_msgs", NULL, 0, mask, sizeof(mask));
++	static const uint8_t wanted[] = { 0, 1, 3, 5, 6, 7, 12, 16, E_ESCAN_RESULT };
++	for (unsigned i = 0; i < sizeof(wanted); i++) {
++		mask[wanted[i] / 8] = (uint8_t)(mask[wanted[i] / 8] | (1u << (wanted[i] % 8)));
++	}
++	int mask_err = hw_ioctl(WLC_SET_VAR, "event_msgs", mask, sizeof(mask), NULL, 0);
++	hw_heard = kalloc_data(HW_HEARD_MOST * sizeof(*hw_heard), Z_WAITOK | Z_ZERO);
++	hw_txq = kalloc_data(HW_TXQ * sizeof(*hw_txq), Z_WAITOK | Z_ZERO);
++	printf("HEROLTE WIFI: event_msgs %d/%d\n", err, mask_err);
++	if (hw_heard == NULL || hw_txq == NULL || !hw_crypto_check()) {
++		printf("HEROLTE WIFI: no memory or no crypto: no station\n");
++		return;
++	}
++	hw_phase = HAKIOS_STA_IDLE;
++	if (kernel_thread_start(hw_service, NULL, &thread) != KERN_SUCCESS) {
++		printf("HEROLTE WIFI: no thread for the chip: no station\n");
++		return;
++	}
++	thread_set_thread_name(thread, "herolte-wifi");
++	thread_deallocate(thread);
++	static struct hakios_sta_scan all;
++	int scan_err = hw_sta_scan(&all);
++	printf("HEROLTE WIFI: a first scan: %d, %u access points\n", scan_err, hw_heard_count);
++	if (hw_level < 3) {
++		printf("HEROLTE WIFI: herowifi=2: no en0, no station (herowifi=3 has them)\n");
++		return;
++	}
++	memcpy(hw_sta_ops.address, hw_mac, 6);
++	hakios_sta_attach(&hw_sta_ops);
++	printf("HEROLTE WIFI: the station is iOS's%s\n", hw_en0 ? ", behind en0" : " (BUT THERE IS NO EN0)");
++	hw_standing();
++}
++
++/*
++ * en0, once the firmware answers: the interface with the link down; hakios.net.c publishes the registry entries. Its
++ * address is the one MobileGestalt reports as the Wi-Fi's (mkadt_herolte.py's /chosen mac-address-wifi0).
++ */
++static void
++hw_en0_make(void)
++{
++	DTEntry node;
++	void const *prop = NULL;
++	unsigned int size = 0;
++	bool adt = SecureDTLookupEntry(NULL, "/chosen", &node) == kSuccess &&
++	    SecureDTGetProperty(node, "mac-address-wifi0", &prop, &size) == kSuccess && size == 6;
++	if (adt) {
++		memcpy(hw_net_link.address, prop, 6);
++	} else {
++		read_random(hw_net_link.address, 6);
++		hw_net_link.address[0] = (uint8_t)((hw_net_link.address[0] & 0xfe) | 0x02);
++	}
++	hw_en0 = hakios_net_attach(&hw_net_link);
++	printf("HEROLTE WIFI: en0 %s, its address %s\n", hw_en0 ? "made" : "NOT MADE",
++	    adt ? "the ADT's mac-address-wifi0" : "a random one");
++}
++
++static void
++hw_msgbuf(uint32_t shared, __unused uint32_t ramsize, const uint8_t *clm, uint32_t clm_len)
++{
++	if (!hw_in_ram(shared, HW_SHARED_BYTES, 4)) {
++		printf("HEROLTE WIFI: shared structure at %#x?\n", shared);
++		return;
++	}
++	hw_dma = ml_io_map_wcomb(HW_DMA_PA, HW_DMA_BYTES);
++	if (!hw_dma) {
++		printf("HEROLTE WIFI: no mapping for the rings\n");
++		return;
++	}
++	for (uint32_t i = 0; i < HW_DMA_BYTES; i += 8) {
++		*(volatile uint64_t *)(hw_dma + i) = 0;
++	}
++	uint32_t info = hw_rd(hw_tcm, shared + 48);
++	hw_rx_off = hw_rd(hw_tcm, shared + 36);
++	if (!hw_in_ram(info, 56, 4) || hw_rx_off > HW_RXOFF_MOST) {
++		printf("HEROLTE WIFI: ring information at %#x, data offset %u?\n", info, hw_rx_off);
++		return;
++	}
++	uint32_t ringmem = hw_rd(hw_tcm, info), h2d_w = hw_rd(hw_tcm, info + 4), h2d_r = hw_rd(hw_tcm, info + 8);
++	uint32_t d2h_w = hw_rd(hw_tcm, info + 12), d2h_r = hw_rd(hw_tcm, info + 16);
++	printf("HEROLTE WIFI: rings at %#x, indices %#x %#x %#x %#x, flow rings %u, rx data offset %u\n", ringmem, h2d_w, h2d_r, d2h_w, d2h_r,
++	    hw_rd16(hw_tcm, info + 52), hw_rx_off);
++	/* five descriptors of 16 bytes; H2D indices of rings 0, 1 and the flow ring (+8), D2H indices of rings 0 to 2 */
++	if (!hw_in_ram(ringmem, 5 * 16, 4) || !hw_in_ram(h2d_w, 12, 2) || !hw_in_ram(h2d_r, 12, 2) || !hw_in_ram(d2h_w, 12, 2) ||
++	    !hw_in_ram(d2h_r, 12, 2)) {
++		printf("HEROLTE WIFI: the rings' addresses are not in the chip's RAM\n");
++		return;
++	}
++	static const uint32_t base[5] = { HW_RING_CTRL, HW_RING_RXPOST, HW_RING_CTRLCPL, HW_RING_TXCPL, HW_RING_RXCPL };
++	static const uint16_t items[5] = { 64, 1024, 64, 1024, 1024 }, size[5] = { 40, 32, 24, 16, 32 };
++	for (unsigned i = 0; i < 5; i++) {
++		uint32_t desc = ringmem + i * 16;
++		hw_wr(hw_tcm, desc + 4, items[i] | ((uint32_t)size[i] << 16));
++		hw_wr(hw_tcm, desc + 8, HW_DMA_PA + base[i]);
++		hw_wr(hw_tcm, desc + 12, 0);
++		uint32_t w = i < 2 ? h2d_w + i * 4 : d2h_w + (i - 2) * 4, r = i < 2 ? h2d_r + i * 4 : d2h_r + (i - 2) * 4;
++		hw_wr16(hw_tcm, w, 0);
++		hw_wr16(hw_tcm, r, 0);
++	}
++	hw_h2d_w = h2d_w;
++	hw_h2d_r = h2d_r;
++	hw_d2h_w = d2h_w;
++	hw_d2h_r = d2h_r;
++	hw_wr(hw_tcm, shared + 56, HW_DMA_PA + HW_SCRATCH);
++	hw_wr(hw_tcm, shared + 60, 0);
++	hw_wr(hw_tcm, shared + 52, 8);
++	hw_wr(hw_tcm, shared + 68, HW_DMA_PA + HW_RINGUPD);
++	hw_wr(hw_tcm, shared + 72, 0);
++	hw_wr(hw_tcm, shared + 64, 1024);
++	hw_wr(hw_cfg, 0x04, hw_rd(hw_cfg, 0x04) | 4u);          /* bus master: the chip may now reach these buffers */
++	for (uint32_t n = 0; n < 16; n++) {
++		hw_submit(hw_fill_post, (void *)(uintptr_t)n);
++	}
++	uint32_t rx_most = hw_rd16(hw_tcm, shared + 34), rx = rx_most && rx_most < HW_RX_COUNT ? rx_most : HW_RX_COUNT;
++	for (uint32_t n = 0; n < rx; n++) {
++		hw_rx_post(n);
++	}
++	printf("HEROLTE WIFI: %u rx buffers posted (the firmware takes up to %u)\n", rx, rx_most);
++
++	uint8_t mac[6] = { 0 };
++	int err = hw_ioctl(WLC_GET_VAR, "cur_etheraddr", NULL, 0, mac, 6);
++	printf("HEROLTE WIFI: cur_etheraddr: %d, %02x:%02x:%02x:%02x:%02x:%02x\n", err, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
++	if (err != 0) {
++		printf("HEROLTE WIFI: the firmware does not answer: Wi-Fi stops here\n");
++		return;
++	}
++	memcpy(hw_mac, mac, 6);
++	if (hw_level >= 3) {
++		hw_en0_make();
++	}
++	if (hw_en0) {
++		/* en0's address (the one MobileGestalt reports), the firmware's too: set before it is up, as brcmfmac does */
++		err = hw_ioctl(WLC_SET_VAR, "cur_etheraddr", hw_net_link.address, 6, NULL, 0);
++		printf("HEROLTE WIFI: the firmware takes en0's address: %d%s\n", err, err == 0 ? "" : ": EN0'S FRAMES WILL NOT REACH IT");
++		if (err == 0) {
++			memcpy(hw_mac, hw_net_link.address, 6);
++		}
++	}
++	char ver[128] = { 0 };
++	err = hw_ioctl(WLC_GET_VAR, "ver", NULL, 0, ver, (uint32_t)sizeof(ver) - 1);
++	for (unsigned i = 0; i < sizeof(ver); i++) {
++		ver[i] = ver[i] == '\n' ? ' ' : ver[i];
++	}
++	printf("HEROLTE WIFI: ver: %d, %s\n", err, ver);
++
++	/* brcmf_c_download_blob(): the CLM in chunks of 1400 bytes */
++	static uint8_t chunk[12 + 1400];
++	uint32_t done = 0;
++	uint16_t flag = 2;                                      /* DL_BEGIN */
++	err = clm_len ? 0 : -1;
++	while (err == 0 && done < clm_len) {
++		uint32_t n = clm_len - done > 1400 ? 1400 : clm_len - done;
++		if (done + n == clm_len) {
++			flag = (uint16_t)(flag | 4);                    /* DL_END */
++		}
++		uint16_t f = (uint16_t)(flag | (1u << 12)), type = 2;
++		memcpy(chunk, &f, 2);
++		memcpy(chunk + 2, &type, 2);
++		memcpy(chunk + 4, &n, 4);
++		memset(chunk + 8, 0, 4);
++		memcpy(chunk + 12, clm + done, n);
++		err = hw_ioctl(WLC_SET_VAR, "clmload", chunk, 12 + n, NULL, 0);
++		flag = (uint16_t)(flag & ~2u);
++		done += n;
++	}
++	uint32_t clm_status = 0;
++	int status_err = hw_ioctl(WLC_GET_VAR, "clmload_status", NULL, 0, &clm_status, 4);
++	printf("HEROLTE WIFI: CLM %u bytes: %d, status %d/%u\n", clm_len, err, status_err, clm_status);
++
++	uint32_t one = 1;
++	printf("HEROLTE WIFI: up: %d\n", hw_ioctl(WLC_UP, NULL, &one, 4, NULL, 0));
++	hw_station_start();
++}
++
++/* herowifi=2 and 3: the firmware into the chip, and the conversation with it. */
++static void
++hw_firmware(uint32_t chip)
++{
++	hw_tcm = ml_io_map(HW_BAR2_PA, HW_BAR2_BYTES);
++	uint8_t *fw = kalloc_data(HW_FW_MAX, Z_WAITOK);
++	char *nvram = kalloc_data(HW_NVRAM_MAX, Z_WAITOK);
++	if (!hw_tcm || !fw || !nvram) {
++		printf("HEROLTE WIFI: no memory for the firmware\n");
++		goto out;
++	}
++	uint32_t fw_len = hw_read_file(HW_FILES "fw.bin", fw, HW_FW_MAX);
++	uint32_t nvram_len = hw_read_file(HW_FILES "nvram.txt", nvram, HW_NVRAM_MAX - 16);
++	printf("HEROLTE WIFI: firmware %u bytes, NVRAM %u bytes\n", fw_len, nvram_len);
++	/* a file that fills its buffer may be cut short */
++	if (fw_len < 4 || fw_len >= HW_FW_MAX || nvram_len == 0 || nvram_len >= HW_NVRAM_MAX - 16) {
++		printf("HEROLTE WIFI: fw.bin or nvram.txt is missing, empty or too big: Wi-Fi stops here\n");
++		goto out;
++	}
++
++	uint32_t erom = bp_rd(HW_ENUM_BASE + 0xfc);
++	uint32_t cr4 = 0, cr4_wrap = 0, pcie2 = 0, d11_wrap[2] = { 0, 0 };
++	unsigned d11s = 0;
++	printf("HEROLTE WIFI: chip %#x, cores from %#x:\n", chip, erom);
++	for (unsigned t = 0; t < 512; t++) {
++		uint32_t val = bp_rd(erom);
++		erom += 4;
++		if ((val & 0xf) == 0xf) {
++			break;
++		}
++		if ((val & 0xf) != 1) {
++			continue;
++		}
++		uint32_t id = (val >> 8) & 0xfff;
++		val = bp_rd(erom);
++		erom += 4;
++		uint32_t nmw = (val >> 14) & 0x1f, nsw = (val >> 19) & 0x1f, rev = val >> 24, base, wrap;
++		if (nmw + nsw == 0 || !hw_core_addrs(&erom, &base, &wrap)) {
++			continue;
++		}
++		printf("HEROLTE WIFI:   core %#x rev %u at %#x wrapper %#x\n", id, rev, base, wrap);
++		if (id == CORE_CR4) {
++			cr4 = base;
++			cr4_wrap = wrap;
++		} else if (id == CORE_PCIE2) {
++			pcie2 = base;
++		} else if (id == CORE_D11 && d11s < 2) {
++			d11_wrap[d11s++] = wrap;
++		}
++	}
++	if (!cr4 || !cr4_wrap || !pcie2) {
++		printf("HEROLTE WIFI: no ARM or no PCIe core\n");
++		goto out;
++	}
++
++	/* brcmf_chip_cr4_set_passive() */
++	uint32_t halted = bp_rd(cr4_wrap + BCMA_IOCTL) & IOCTL_CPUHALT;
++	hw_core_reset(cr4_wrap, halted, IOCTL_CPUHALT, IOCTL_CPUHALT);
++	for (unsigned i = 0; i < d11s; i++) {
++		hw_core_disable(d11_wrap[i], IOCTL_PHYRESET | IOCTL_PHYCLOCK, IOCTL_PHYCLOCK);
++	}
++	/* brcmf_pcie_attach(): the window of BAR2 may not be sized properly */
++	bp_wr(pcie2 + 0x120, 0x4e0);
++	bp_wr(pcie2 + 0x124, bp_rd(pcie2 + 0x124));
++
++	/* brcmf_chip_tcm_ramsize() */
++	uint32_t cap = bp_rd(cr4 + 4), banks = (cap & 0xf) + ((cap >> 4) & 0xf), ramsize = 0;
++	for (uint32_t i = 0; i < banks; i++) {
++		bp_wr(cr4 + 0x40, i);
++		uint32_t info = bp_rd(cr4 + 0x44);
++		ramsize += ((info & 0x7f) + 1) * ((info & 0x200) ? 1024u : 8192u);
++	}
++	printf("HEROLTE WIFI: %u banks, RAM %u KiB at %#x\n", banks, ramsize / 1024, HW_RAMBASE);
++	if (ramsize == 0 || (ramsize & 3) || ramsize > HW_BAR2_BYTES - HW_RAMBASE || fw_len + HW_NVRAM_MAX > ramsize) {
++		printf("HEROLTE WIFI: the RAM does not take %u bytes of firmware\n", fw_len);
++		goto out;
++	}
++	hw_ram_end = HW_RAMBASE + ramsize;
++
++	uint32_t nvram_bytes = hw_nvram_strip(nvram, nvram_len);
++	uint32_t resetintr;
++	memcpy(&resetintr, fw, 4);
++	uint64_t start = mach_absolute_time(), ns;
++	hw_copy_to_tcm(HW_RAMBASE, fw, fw_len);
++	hw_wr(hw_tcm, HW_RAMBASE + ramsize - 4, 0);
++	hw_copy_to_tcm(HW_RAMBASE + ramsize - nvram_bytes, (const uint8_t *)nvram, nvram_bytes);
++	uint32_t bad = 0;
++	for (uint32_t i = 0; i + 4 <= fw_len; i += 4) {
++		uint32_t word;
++		memcpy(&word, fw + i, 4);
++		bad += hw_rd(hw_tcm, HW_RAMBASE + i) != word;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
++	printf("HEROLTE WIFI: copied and read back in %llu ms, %u words differ; NVRAM %u bytes, reset vector %#x\n", (unsigned long long)(ns / 1000000), bad, nvram_bytes, resetintr);
++	uint32_t written = hw_rd(hw_tcm, HW_RAMBASE + ramsize - 4);
++	if (bad != 0) {
++		goto out;
++	}
++
++	/* brcmf_chip_cr4_set_active() */
++	hw_wr(hw_tcm, 0, resetintr);
++	hw_core_reset(cr4_wrap, IOCTL_CPUHALT, 0, 0);
++	uint32_t shared = written;
++	for (unsigned t = 0; t < 100 && shared == written; t++) {
++		IOSleep(50);
++		shared = hw_rd(hw_tcm, HW_RAMBASE + ramsize - 4);
++	}
++	if (shared == written) {
++		printf("HEROLTE WIFI: the firmware did not start: last word %#x, first word %#x, ARM ioctl %#x reset %#x\n", shared, hw_rd(hw_tcm, HW_RAMBASE),
++		    bp_rd(cr4_wrap + BCMA_IOCTL), bp_rd(cr4_wrap + BCMA_RESET_CTL));
++		goto out;
++	}
++	if (!hw_in_ram(shared, HW_SHARED_BYTES, 4)) {
++		printf("HEROLTE WIFI: the firmware's last word is not an address: %#x\n", shared);
++		goto out;
++	}
++	uint32_t flags = hw_rd(hw_tcm, shared), console = hw_rd(hw_tcm, shared + 20);
++	printf("HEROLTE WIFI: THE FIRMWARE RUNS: shared at %#x, protocol %u, flags %#x, rings at %#x, console at %#x\n", shared, flags & 0xff, flags,
++	    hw_rd(hw_tcm, shared + 48), console);
++	if (!hw_in_ram(console, 20, 4)) {
++		printf("HEROLTE WIFI: console at %#x?\n", console);
++		goto out;
++	}
++	hw_console_at = console;
++	hw_pcie2 = pcie2;
++	IOSleep(1000);
++	hw_console(console, &hw_console_done);
++	uint8_t *clm = kalloc_data(HW_CLM_MAX, Z_WAITOK);
++	uint32_t clm_len = clm ? hw_read_file(HW_FILES "clm.blob", clm, HW_CLM_MAX) : 0;
++	if (clm_len >= HW_CLM_MAX) {
++		printf("HEROLTE WIFI: clm.blob is too big: not loaded\n");
++		clm_len = 0;
++	}
++	hw_msgbuf(shared, ramsize, clm, clm_len);
++	if (clm) {
++		kfree_data(clm, HW_CLM_MAX);
++	}
++out:
++	if (fw) {
++		kfree_data(fw, HW_FW_MAX);
++	}
++	if (nvram) {
++		kfree_data(nvram, HW_NVRAM_MAX);
++	}
++}
++
++/* ---- what bsd/dev/herolte_gpu.c calls ------------------------------------------------------------------------------ */
++
++/* herowifi, 0 to 3; anything else is 0. */
++int
++herolte_wifi27_level(void)
++{
++	if (hw_level < 0) {
++		uint32_t v = 0;
++		if (!PE_parse_boot_argn("herowifi", &v, sizeof(v))) {
++			v = 0;
++		}
++		if (v > 3) {
++			printf("HEROLTE WIFI: herowifi=%u is not 0 to 3: off\n", v);
++			v = 0;
++		}
++		hw_level = (int)v;
++	}
++	return hw_level;
++}
++
++static bool
++hw_file_there(const char *path)
++{
++	vnode_t vp = NULLVP;
++	if (rootvnode == NULLVP || vnode_lookup(path, 0, &vp, vfs_context_kernel()) != 0) {
++		return false;
++	}
++	vnode_put(vp);
++	return true;
++}
++
++/*
++ * Before the link: may it be brought up? At herowifi=2 and 3 the firmware's files are waited for, up to two minutes: until
++ * the drop zone is all written (a file half written must not be loaded). Without them nothing is touched.
++ */
++bool
++herolte_wifi27_wait_files(void)
++{
++	int level = herolte_wifi27_level();
++	if (level < 2) {
++		return level == 1;
++	}
++	for (uint32_t waited = 0;; waited += 500) {
++		bool settled = __c11_atomic_load(&herolte_drop_settled, __ATOMIC_ACQUIRE);
++		bool over = settled || waited >= HW_FILES_WAIT_MS;
++		if (over) {
++			if (hw_file_there(HW_FILES "fw.bin") && hw_file_there(HW_FILES "nvram.txt")) {
++				printf("HEROLTE WIFI: the firmware's files after %u ms\n", waited);
++				return true;
++			}
++			printf("HEROLTE WIFI: " HW_FILES "fw.bin or nvram.txt is missing: Wi-Fi stops here\n");
++			return false;
++		}
++		IOSleep(500);
++	}
++}
++
++/* The link is up, BAR0 and BAR2 are assigned (herolte_gpu.c's hg_wifi_thread). Once. */
++void
++herolte_wifi27_start(vm_offset_t cfg)
++{
++	static bool started;
++	int level = herolte_wifi27_level();
++
++	if (level == 0 || started) {
++		return;
++	}
++	started = true;
++	hw_cfg = cfg;
++	uint32_t id = hw_rd(cfg, 0);
++	if ((id & 0xffff) != HW_PCI_BROADCOM) {
++		printf("HEROLTE WIFI: no Broadcom chip on the link (id %#x)\n", id);
++		return;
++	}
++	hw_regs = ml_io_map(HW_BAR0_PA, 0x8000);
++	if (!hw_regs) {
++		printf("HEROLTE WIFI: BAR0 not mapped\n");
++		return;
++	}
++	uint32_t chip = bp_rd(HW_ENUM_BASE);
++	printf("HEROLTE WIFI: herowifi=%d: PCIe id %#x, ChipCommon %#x (chip %#x revision %u)\n", level, id, chip, chip & 0xffff,
++	    (chip >> 16) & 0xf);
++	if (level < 2) {
++		return;
++	}
++	if ((chip & 0xffff) != HW_CHIP_4359) {
++		printf("HEROLTE WIFI: not a 4359: Wi-Fi stops here\n");
++		return;
++	}
++	hw_firmware(chip);
++}
++#endif /* HEROLTE, not STARLTE */
+diff --git a/bsd/dev/herolte_wifi27.h b/bsd/dev/herolte_wifi27.h
+new file mode 100644
+index 0000000..4ac20ac
+--- /dev/null
++++ b/bsd/dev/herolte_wifi27.h
+@@ -0,0 +1,18 @@
++/*
++ * The Galaxy S7's Wi-Fi (bsd/dev/herolte_wifi27.c), as bsd/dev/herolte_gpu.c calls it. herolte_gpu.c owns the PCIe link.
++ */
++#ifndef HEROLTE_WIFI27_H
++#define HEROLTE_WIFI27_H
++#include <pexpert/arm64/board_config.h>
++#include <mach/mach_types.h>
++
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) && !defined(ARM64_BOARD_CONFIG_STARLTE)
++int herolte_wifi27_level(void);                 /* boot-arg herowifi: 0 (off) to 3 */
++bool herolte_wifi27_wait_files(void);           /* before the link: false means leave the hardware alone */
++void herolte_wifi27_start(vm_offset_t cfg);     /* the link is up: cfg is the chip's configuration space */
++#else
++static inline int herolte_wifi27_level(void) { return 0; }
++static inline bool herolte_wifi27_wait_files(void) { return false; }
++static inline void herolte_wifi27_start(vm_offset_t cfg) { (void)cfg; }
++#endif
++#endif
