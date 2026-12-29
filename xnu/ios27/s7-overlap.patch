@@ -1,0 +1,241 @@
+diff --git a/iokit/Kernel/arm/HeroGPU.cpp b/iokit/Kernel/arm/HeroGPU.cpp
+index 87b6ce8..0b9849f 100644
+--- a/iokit/Kernel/arm/HeroGPU.cpp
++++ b/iokit/Kernel/arm/HeroGPU.cpp
+@@ -17,6 +17,8 @@
+  *                                       height, pixel format, offset, planes]
+  *   7 SyncBO      [handle]          clean+invalidate an imported surface's CPU caches
+  *   8 HostBO      [address, size]   -> [handle, gpu_va, size]  the caller's own pages, whole 4 KiB ones it may write
++ *  10 FrameBegin  []                -> [ticket]  the window server is about to draw a frame, and may show it already
++ *  11 FrameEnd    [ticket]          its last job is done
+  *
+  * Buffers are wired kernel buffers mapped noncached on the GPU side; the
+  * Mali is not IO-coherent, so the CPU sees them write-combined only (their
+@@ -61,6 +63,8 @@ enum {
+ 	kHeroGPUSyncBO   = 7,
+ 	kHeroGPUHostBO   = 8,
+ 	kHeroGPUSubmitList = 9, /* up to 16 chains in order, bit 0 of each its js -> [status, us, index of the first that failed] */
++	kHeroGPUFrameBegin = 10,
++	kHeroGPUFrameEnd = 11,
+ };
+ 
+ #define HEROGPU_MAX_BOS         4096
+@@ -333,12 +337,107 @@ class IOAcceleratorES : public IOService {
+ 
+ OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
+ 
++/*
++ * Frames announced and not drawn yet. A submit lasts as long as its jobs, so the window server prepared a frame, waited for all of
++ * it to be drawn, and only then began the next: 26 ms of its own and 28 of the GPU's, one after the other (29 December 2026, the
++ * home screen's glass). Now it takes a ticket, hands the frame to the display at once and prepares the next while a thread
++ * of it has this one drawn; the display (SweetFramebuffer.cpp) shows a frame once every ticket given out before its swap is back,
++ * and holds a swap until the frame before it is drawn, as it does with the S9's queue: two frames under way at most.
++ * herogpu_overlap=0: no tickets, and the driver does as before.
++ */
++#define HF_MOST 60
++#define HF_WAIT_MS 500
++static IOLock *hf_lock;
++static uint64_t hf_given, hf_back;      /* tickets are 1, 2, ...; all up to hf_back are back */
++static uint64_t hf_out;                 /* those out, by their number's low six bits */
++static uint32_t hf_late;
++
++extern "C" {
++uint64_t herolte_frame_begin(void);
++bool herolte_frame_end(uint64_t ticket);
++uint64_t herolte_frame_seq(void);
++void herolte_frame_wait(uint64_t ticket);
++}
++
++/* a ticket, or 0: none to be had */
++uint64_t
++herolte_frame_begin(void)
++{
++	uint64_t t = 0;
++	if (hf_lock != NULL) {
++		IOLockLock(hf_lock);
++		if (hf_given - hf_back < HF_MOST) {
++			t = ++hf_given;
++			hf_out |= 1ull << (t & 63);
++		}
++		IOLockUnlock(hf_lock);
++	}
++	return t;
++}
++
++bool
++herolte_frame_end(uint64_t ticket)
++{
++	bool was = false;
++	if (hf_lock == NULL) {
++		return false;
++	}
++	IOLockLock(hf_lock);
++	if (ticket > hf_back && ticket <= hf_given && (hf_out >> (ticket & 63) & 1)) {
++		was = true;
++		hf_out &= ~(1ull << (ticket & 63));
++		while (hf_back < hf_given && !(hf_out >> ((hf_back + 1) & 63) & 1)) {
++			hf_back++;
++		}
++		IOLockWakeup(hf_lock, &hf_back, false);
++	}
++	IOLockUnlock(hf_lock);
++	return was;
++}
++
++/* the last ticket given out */
++uint64_t
++herolte_frame_seq(void)
++{
++	uint64_t t = 0;
++	if (hf_lock != NULL) {
++		IOLockLock(hf_lock);
++		t = hf_given;
++		IOLockUnlock(hf_lock);
++	}
++	return t;
++}
++
++/* asleep until every ticket up to this one is back; not for ever, as a job that hangs is ended by its own time limit */
++void
++herolte_frame_wait(uint64_t ticket)
++{
++	uint64_t deadline;
++	bool late = false;
++	if (hf_lock == NULL || ticket == 0) {
++		return;
++	}
++	clock_interval_to_deadline(HF_WAIT_MS, NSEC_PER_MSEC, &deadline);
++	IOLockLock(hf_lock);
++	while (hf_back < ticket && !late) {
++		late = IOLockSleepDeadline(hf_lock, &hf_back, deadline, THREAD_UNINT) == THREAD_TIMED_OUT && hf_back < ticket;
++	}
++	uint64_t back = hf_back;
++	uint32_t n = late ? ++hf_late : 0;
++	IOLockUnlock(hf_lock);
++	if (n != 0 && n <= 8) {
++		IOLog("HEROGPU: frame %llu not drawn within %u ms (done: %llu): shown as it is\n", ticket, HF_WAIT_MS, back);
++	}
++}
++
+ class HeroGPUUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(HeroGPUUserClient);
+ 
+ 	task_t             fTask;
+ 	IOLock            *fLock;
+ 	struct herogpu_bo *fBOs;          /* handle = index + 1 */
++	uint64_t           fFrames[HF_MOST];      /* tickets of its that are out */
++	void framesOver(void);
+ 
+ public:
+ 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
+@@ -360,6 +459,11 @@ HeroGPU::start(IOService *provider)
+ 	}
+ 	setProperty(kIOUserClientClassKey, "HeroGPUUserClient");
+ 	setProperty("GPU", "Mali-T880 MP12");
++	int overlap = 1;
++	PE_parse_boot_argn("herogpu_overlap", &overlap, sizeof(overlap));
++	if (overlap) {
++		hf_lock = IOLockAlloc();
++	}
+ 	registerService();
+ 	IOLog("HEROGPU: registered\n");
+ 	int accel = 1;
+@@ -410,9 +514,22 @@ HeroGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type
+ 	return fLock != NULL && fBOs != NULL && herolte_gpu_up();
+ }
+ 
++/* A client that goes: nothing waits for what it did not finish. */
++void
++HeroGPUUserClient::framesOver(void)
++{
++	for (unsigned i = 0; i < HF_MOST; i++) {
++		uint64_t t = __atomic_exchange_n(&fFrames[i], 0, __ATOMIC_ACQ_REL);
++		if (t != 0) {
++			(void)herolte_frame_end(t);
++		}
++	}
++}
++
+ IOReturn
+ HeroGPUUserClient::clientClose(void)
+ {
++	framesOver();
+ 	terminate();
+ 	return kIOReturnSuccess;
+ }
+@@ -420,6 +537,7 @@ HeroGPUUserClient::clientClose(void)
+ void
+ HeroGPUUserClient::free(void)
+ {
++	framesOver();
+ 	if (fBOs != NULL) {
+ 		for (unsigned i = 0; i < HEROGPU_MAX_BOS; i++) {
+ 			herogpu_bo_free(&fBOs[i]);
+@@ -445,6 +563,25 @@ HeroGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
+ 	uint64_t in0 = args->scalarInputCount > 0 ? args->scalarInput[0] : 0;
+ 	uint64_t in1 = args->scalarInputCount > 1 ? args->scalarInput[1] : 0;
+ 
++	/* (neither waits for the client's lock) */
++	if (selector == kHeroGPUFrameBegin || selector == kHeroGPUFrameEnd) {
++		uint64_t t = selector == kHeroGPUFrameBegin ? herolte_frame_begin() : in0;
++		bool known = false;
++		for (unsigned i = 0; i < HF_MOST && t != 0 && !known; i++) {
++			uint64_t was = selector == kHeroGPUFrameBegin ? 0 : t;
++			known = __atomic_compare_exchange_n(&fFrames[i], &was, selector == kHeroGPUFrameBegin ? t : 0, false,
++			    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
++		}
++		if (known && selector == kHeroGPUFrameEnd) {
++			(void)herolte_frame_end(t);
++		}
++		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++			args->scalarOutput[i] = i == 0 && selector == kHeroGPUFrameBegin && known ? t : 0;
++		}
++		return known ? kIOReturnSuccess : hf_lock == NULL ? kIOReturnUnsupported :
++		    selector == kHeroGPUFrameBegin ? kIOReturnNoResources : kIOReturnBadArgument;
++	}
++
+ 	IOLockLock(fLock);
+ 	switch (selector) {
+ 	case kHeroGPUGetParam:
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 14eaa15..0fb3868 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -91,6 +91,10 @@ uint64_t sweet_fb_off_at;
+ #include <kern/thread_call.h>
+ #include <sys/proc.h>
+ #include <sys/hakios.herolte_gpu.h>
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) && !defined(ARM64_BOARD_CONFIG_STARLTE)
++extern "C" uint64_t herolte_frame_seq(void);           /* iokit/Kernel/arm/HeroGPU.cpp: frames announced, not drawn yet */
++extern "C" void herolte_frame_wait(uint64_t ticket);
++#endif
+ #include <sys/hakios.starlte_gpu.h>
+ #include <sys/hakios.sweet_fb.h>
+ #include <sys/hakios.starlte_touch.h>        /* starlte_touch_script_t0 (bsd/dev/starlte_touch.c) */
+@@ -1389,6 +1393,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	}
+ 	uint64_t pf_woke = sweet_fb_prof ? mach_absolute_time() : 0;
+ #else
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) && !defined(ARM64_BOARD_CONFIG_STARLTE)
++	if (rec != NULL && recSeq != 0) {
++		herolte_frame_wait(recSeq);     /* its drawing, which goes on after its swap */
++	}
++#endif
+ 	(void)recSeq; (void)fi_fence; uint64_t pf_woke = sweet_fb_prof ? mach_absolute_time() : 0; /* FRANKEL (generic boards): as STARLTE */
+ #endif
+ 	if (rec != NULL) {
+@@ -1859,6 +1868,14 @@ AppleCLCD::swap(const uint8_t *rec, uint32_t size)
+ 		}
+ 		sweet_fb_pf_stamp = pf_t1;
+ 	}
++#elif defined(ARM64_BOARD_CONFIG_HEROLTE)
++	/* as above, with the frames the window server announced (HeroGPU.cpp): this one, and the one before it done */
++	uint64_t seq = herolte_frame_seq();
++	static uint64_t prevSwapSeq;
++	uint64_t prev = __atomic_exchange_n(&prevSwapSeq, seq, __ATOMIC_RELAXED);
++	if (prev != 0 && prev != seq) {
++		herolte_frame_wait(prev);
++	}
+ #else
+ 	uint64_t seq = 0;
+ #endif
