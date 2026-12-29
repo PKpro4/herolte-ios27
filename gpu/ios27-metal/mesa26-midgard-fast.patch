@@ -1,0 +1,849 @@
+diff -ru a/src/panfrost/compiler/midgard/compiler.h b/src/panfrost/compiler/midgard/compiler.h
+--- a/src/panfrost/compiler/midgard/compiler.h	2026-12-29 13:11:08.104183249 +0100
++++ b/src/panfrost/compiler/midgard/compiler.h	2026-12-29 13:11:08.114183247 +0100
+@@ -175,6 +175,12 @@
+    unsigned bundle_id;
+ } midgard_instruction;
+ 
++/* One node that is live at a block's edge, and which of its bytes */
++struct midgard_live {
++   unsigned node;
++   uint16_t mask;
++};
++
+ typedef struct midgard_block {
+    /* Link to next block. Must be first for mir_get_block */
+    struct list_head link;
+@@ -193,8 +199,9 @@
+    /* In liveness analysis, these are live masks (per-component) for
+     * indices for the block. Scalar compilers have the luxury of using
+     * simple bit fields, but for us, liveness is a vector idea. */
+-   uint16_t *live_in;
+-   uint16_t *live_out;
++   struct midgard_live *live_in;
++   struct midgard_live *live_out;
++   unsigned live_in_count, live_out_count;
+ 
+    bool scheduled;
+ 
+@@ -683,6 +690,24 @@
+ void mir_liveness_ins_update(uint16_t *live, const midgard_instruction *ins,
+                              unsigned max);
+ void mir_compute_liveness(compiler_context *ctx);
++
++/* The bytes live at one place of a block, walking it backwards from its end:
++ * by node in live[], the nodes with any in nodes[]. One walk serves all the
++ * blocks of a shader, so nothing here is sized by blocks times nodes. */
++struct mir_live_walk {
++   uint16_t *live;
++   unsigned *nodes, *where;
++   unsigned count, max;
++   unsigned bytes;
++};
++
++void mir_live_walk_init(struct mir_live_walk *w, unsigned temp_count);
++void mir_live_walk_begin(struct mir_live_walk *w, const midgard_block *block);
++void mir_live_walk_update(struct mir_live_walk *w,
++                          const midgard_instruction *ins);
++void mir_live_walk_end(struct mir_live_walk *w);
++void mir_live_walk_fini(struct mir_live_walk *w);
++uint16_t mir_live_out(const midgard_block *block, unsigned node);
+ void mir_invalidate_liveness(compiler_context *ctx);
+ bool mir_is_live_after(compiler_context *ctx, const midgard_block *block,
+                        const midgard_instruction *start, int src);
+diff -ru a/src/panfrost/compiler/midgard/midgard_liveness.c b/src/panfrost/compiler/midgard/midgard_liveness.c
+--- a/src/panfrost/compiler/midgard/midgard_liveness.c	2026-12-29 13:11:08.104183249 +0100
++++ b/src/panfrost/compiler/midgard/midgard_liveness.c	2026-12-29 13:11:08.114183247 +0100
+@@ -27,15 +27,6 @@
+    live[node] &= ~mask;
+ }
+ 
+-static bool
+-mir_liveness_get(uint16_t *live, unsigned node, uint16_t max)
+-{
+-   if (node >= max)
+-      return false;
+-
+-   return live[node];
+-}
+-
+ void
+ mir_liveness_ins_update(uint16_t *live, const midgard_instruction *ins,
+                         unsigned max)
+@@ -52,15 +43,109 @@
+    }
+ }
+ 
+-/* live_out[s] = sum { p in succ[s] } ( live_in[p] ) */
++void
++mir_live_walk_init(struct mir_live_walk *w, unsigned temp_count)
++{
++   *w = (struct mir_live_walk){
++      .live = calloc(MAX2(temp_count, 1), sizeof(w->live[0])),
++      .nodes = malloc(MAX2(temp_count, 1) * sizeof(w->nodes[0])),
++      .where = malloc(MAX2(temp_count, 1) * sizeof(w->where[0])),
++      .max = temp_count,
++   };
++}
++
++static void
++mir_live_walk_set(struct mir_live_walk *w, unsigned node, uint16_t mask)
++{
++   if (node >= w->max || w->live[node] == mask)
++      return;
++
++   w->bytes += util_bitcount(mask) - util_bitcount(w->live[node]);
++
++   if (!w->live[node]) {
++      w->where[node] = w->count;
++      w->nodes[w->count++] = node;
++   } else if (!mask) {
++      unsigned last = w->nodes[--w->count];
++      w->nodes[w->where[node]] = last;
++      w->where[last] = w->where[node];
++   }
++
++   w->live[node] = mask;
++}
+ 
+ static void
+-liveness_block_live_out(midgard_block *blk, unsigned temp_count)
++mir_live_walk_add(struct mir_live_walk *w, const struct midgard_live *set,
++                  unsigned count)
++{
++   for (unsigned i = 0; i < count; ++i) {
++      if (set[i].node < w->max)
++         mir_live_walk_set(w, set[i].node, w->live[set[i].node] | set[i].mask);
++   }
++}
++
++void
++mir_live_walk_begin(struct mir_live_walk *w, const midgard_block *block)
++{
++   mir_live_walk_add(w, block->live_out, block->live_out_count);
++}
++
++void
++mir_live_walk_update(struct mir_live_walk *w, const midgard_instruction *ins)
++{
++   /* live_in[s] = GEN[s] + (live_out[s] - KILL[s]) */
++
++   if (ins->dest < w->max)
++      mir_live_walk_set(w, ins->dest, w->live[ins->dest] & ~mir_bytemask(ins));
++
++   mir_foreach_src(ins, src) {
++      unsigned node = ins->src[src];
++
++      if (node < w->max)
++         mir_live_walk_set(
++            w, node, w->live[node] | mir_bytemask_of_read_components(ins, node));
++   }
++}
++
++void
++mir_live_walk_end(struct mir_live_walk *w)
++{
++   for (unsigned i = 0; i < w->count; ++i)
++      w->live[w->nodes[i]] = 0;
++
++   w->count = 0;
++   w->bytes = 0;
++}
++
++void
++mir_live_walk_fini(struct mir_live_walk *w)
+ {
+-   mir_foreach_successor(blk, succ) {
+-      for (unsigned i = 0; i < temp_count; ++i)
+-         blk->live_out[i] |= succ->live_in[i];
++   free(w->live);
++   free(w->nodes);
++   free(w->where);
++}
++
++static struct midgard_live *
++mir_live_walk_save(const struct mir_live_walk *w, midgard_block *blk)
++{
++   struct midgard_live *set =
++      ralloc_array(blk, struct midgard_live, MAX2(w->count, 1));
++
++   for (unsigned i = 0; i < w->count; ++i)
++      set[i] = (struct midgard_live){w->nodes[i], w->live[w->nodes[i]]};
++
++   return set;
++}
++
++uint16_t
++mir_live_out(const midgard_block *block, unsigned node)
++{
++   for (unsigned i = 0; i < block->live_out_count; ++i) {
++      if (block->live_out[i].node == node)
++         return block->live_out[i].mask;
+    }
++
++   return 0;
+ }
+ 
+ /* Liveness analysis is a backwards-may dataflow analysis pass. Within a block,
+@@ -68,25 +153,33 @@
+  * returns whether progress was made. */
+ 
+ static bool
+-liveness_block_update(midgard_block *blk, unsigned temp_count)
++liveness_block_update(midgard_block *blk, struct mir_live_walk *w)
+ {
+-   bool progress = false;
++   /* live_out[s] = sum { p in succ[s] } ( live_in[p] ) */
+ 
+-   liveness_block_live_out(blk, temp_count);
++   mir_foreach_successor(blk, succ)
++      mir_live_walk_add(w, succ->live_in, succ->live_in_count);
+ 
+-   uint16_t *live = ralloc_array(blk, uint16_t, temp_count);
+-   memcpy(live, blk->live_out, temp_count * sizeof(uint16_t));
++   ralloc_free(blk->live_out);
++   blk->live_out = mir_live_walk_save(w, blk);
++   blk->live_out_count = w->count;
+ 
+    mir_foreach_instr_in_block_rev(blk, ins)
+-      mir_liveness_ins_update(live, (midgard_instruction *)ins, temp_count);
++      mir_live_walk_update(w, (midgard_instruction *)ins);
+ 
+-   /* To figure out progress, diff live_in */
++   /* The sets only grow, so there is progress if there are more bytes */
+ 
+-   for (unsigned i = 0; (i < temp_count) && !progress; ++i)
+-      progress |= (blk->live_in[i] != live[i]);
++   unsigned before = 0;
++   for (unsigned i = 0; i < blk->live_in_count; ++i)
++      before += util_bitcount(blk->live_in[i].mask);
++
++   bool progress = w->bytes != before;
+ 
+    ralloc_free(blk->live_in);
+-   blk->live_in = live;
++   blk->live_in = mir_live_walk_save(w, blk);
++   blk->live_in_count = w->count;
++
++   mir_live_walk_end(w);
+ 
+    return progress;
+ }
+@@ -104,6 +197,7 @@
+ 
+       block->live_in = NULL;
+       block->live_out = NULL;
++      block->live_in_count = block->live_out_count = 0;
+    }
+ }
+ 
+@@ -133,11 +227,8 @@
+ 
+    mir_free_liveness(ctx);
+ 
+-   mir_foreach_block(ctx, _block) {
+-      midgard_block *block = (midgard_block *)_block;
+-      block->live_in = rzalloc_array(block, uint16_t, ctx->temp_count);
+-      block->live_out = rzalloc_array(block, uint16_t, ctx->temp_count);
+-   }
++   struct mir_live_walk walk;
++   mir_live_walk_init(&walk, ctx->temp_count);
+ 
+    /* Initialize the work list with the exit block */
+    struct set_entry *cur;
+@@ -152,7 +243,7 @@
+       _mesa_set_remove(work_list, cur);
+ 
+       /* Update its liveness information */
+-      bool progress = liveness_block_update(blk, ctx->temp_count);
++      bool progress = liveness_block_update(blk, &walk);
+ 
+       /* If we made progress, we need to process the predecessors */
+ 
+@@ -164,6 +255,7 @@
+       _mesa_set_add(visited, blk);
+    } while ((cur = _mesa_set_next_entry(work_list, NULL)) != NULL);
+ 
++   mir_live_walk_fini(&walk);
+    _mesa_set_destroy(visited, NULL);
+    _mesa_set_destroy(work_list, NULL);
+ 
+@@ -192,7 +284,7 @@
+ 
+    /* Check whether we're live in the successors */
+ 
+-   if (mir_liveness_get(block->live_out, src, ctx->temp_count))
++   if (mir_live_out(block, src))
+       return true;
+ 
+    /* Check the rest of the block for liveness */
+diff -ru a/src/panfrost/compiler/midgard/midgard_opt_dce.c b/src/panfrost/compiler/midgard/midgard_opt_dce.c
+--- a/src/panfrost/compiler/midgard/midgard_opt_dce.c	2026-12-29 13:11:08.104183249 +0100
++++ b/src/panfrost/compiler/midgard/midgard_opt_dce.c	2026-12-29 13:11:08.114183247 +0100
+@@ -50,12 +50,13 @@
+ 
+ static bool
+ midgard_opt_dead_code_eliminate_block(compiler_context *ctx,
+-                                      midgard_block *block)
++                                      midgard_block *block,
++                                      struct mir_live_walk *walk)
+ {
+    bool progress = false;
+ 
+-   uint16_t *live =
+-      mem_dup(block->live_out, ctx->temp_count * sizeof(uint16_t));
++   const uint16_t *live = walk->live;
++   mir_live_walk_begin(walk, block);
+ 
+    mir_foreach_instr_in_block_rev(block, ins) {
+       if (can_cull_mask(ctx, ins)) {
+@@ -74,7 +75,7 @@
+          progress |= (ins->mask != oldmask);
+       }
+ 
+-      mir_liveness_ins_update(live, ins, ctx->temp_count);
++      mir_live_walk_update(walk, ins);
+    }
+ 
+    mir_foreach_instr_in_block_safe(block, ins) {
+@@ -84,7 +85,7 @@
+       }
+    }
+ 
+-   free(live);
++   mir_live_walk_end(walk);
+ 
+    return progress;
+ }
+@@ -102,12 +103,16 @@
+    mir_compute_liveness(ctx);
+ 
+    bool progress = false;
++   struct mir_live_walk walk;
++   mir_live_walk_init(&walk, ctx->temp_count);
+ 
+    mir_foreach_block(ctx, block) {
+-      progress |=
+-         midgard_opt_dead_code_eliminate_block(ctx, (midgard_block *)block);
++      progress |= midgard_opt_dead_code_eliminate_block(
++         ctx, (midgard_block *)block, &walk);
+    }
+ 
++   mir_live_walk_fini(&walk);
++
+    return progress;
+ }
+ 
+diff -ru a/src/panfrost/compiler/midgard/midgard_ra.c b/src/panfrost/compiler/midgard/midgard_ra.c
+--- a/src/panfrost/compiler/midgard/midgard_ra.c	2026-12-29 13:11:08.104183249 +0100
++++ b/src/panfrost/compiler/midgard/midgard_ra.c	2026-12-29 13:11:08.124183245 +0100
+@@ -10,6 +10,17 @@
+ #include "midgard_ops.h"
+ #include "midgard_quirks.h"
+ 
++struct lcra_edge {
++   unsigned node;
++   uint32_t mask;
++};
++
++struct lcra_row {
++   struct lcra_edge *edges;
++   unsigned count, capacity;
++   unsigned constraints;
++};
++
+ struct lcra_state {
+    unsigned node_count;
+ 
+@@ -28,7 +39,11 @@
+     * Note for Midgard, there are 16 components so the bias is in range
+     * [-15, 15] so encoded by 32-bit field. */
+ 
+-   uint32_t *linear;
++   /* rows[i] holds the constraints of node i against the nodes it meets, and
++    * only those: a node_count^2 table is 1.3 GB for CoreAnimation's generic
++    * shaders. Filled by appending, merged by lcra_merge_rows(). */
++   struct lcra_row *rows;
++   bool merged;
+ 
+    /* Per node max modulus constraints */
+    uint8_t *modulus;
+@@ -72,7 +87,7 @@
+    l->class_count = class_count;
+ 
+    l->alignment = calloc(sizeof(l->alignment[0]), node_count);
+-   l->linear = calloc(sizeof(l->linear[0]), node_count * node_count);
++   l->rows = calloc(sizeof(l->rows[0]), node_count);
+    l->modulus = calloc(sizeof(l->modulus[0]), node_count);
+    l->class = calloc(sizeof(l->class[0]), node_count);
+    l->class_start = calloc(sizeof(l->class_start[0]), class_count);
+@@ -94,7 +109,9 @@
+       return;
+ 
+    free(l->alignment);
+-   free(l->linear);
++   for (unsigned i = 0; i < l->node_count; ++i)
++      free(l->rows[i].edges);
++   free(l->rows);
+    free(l->modulus);
+    free(l->class);
+    free(l->class_start);
+@@ -132,6 +149,64 @@
+ }
+ 
+ static void
++lcra_row_add(struct lcra_row *row, unsigned node, uint32_t mask)
++{
++   if (!mask)
++      return;
++
++   if (row->count && row->edges[row->count - 1].node == node) {
++      row->edges[row->count - 1].mask |= mask;
++      return;
++   }
++
++   if (row->count == row->capacity) {
++      row->capacity = MAX2(row->capacity * 2, 16);
++      row->edges = realloc(row->edges, row->capacity * sizeof(row->edges[0]));
++   }
++
++   row->edges[row->count++] = (struct lcra_edge){node, mask};
++}
++
++/* One edge for each pair, and the number of its constraints */
++
++static void
++lcra_merge_rows(struct lcra_state *l)
++{
++   if (l->merged)
++      return;
++
++   /* where[n]: 1 + the place of node n in the row at hand */
++   unsigned *where = calloc(sizeof(where[0]), l->node_count);
++
++   for (unsigned i = 0; i < l->node_count; ++i) {
++      struct lcra_row *row = &l->rows[i];
++      unsigned n = 0;
++
++      for (unsigned e = 0; e < row->count; ++e) {
++         struct lcra_edge edge = row->edges[e];
++
++         if (where[edge.node]) {
++            row->edges[where[edge.node] - 1].mask |= edge.mask;
++         } else {
++            row->edges[n++] = edge;
++            where[edge.node] = n;
++         }
++      }
++
++      row->count = n;
++      row->constraints = 0;
++
++      for (unsigned e = 0; e < n; ++e) {
++         row->constraints += util_bitcount(row->edges[e].mask);
++         where[row->edges[e].node] = 0;
++      }
++   }
++
++   free(where);
++   l->merged = true;
++}
++
++static void
+ lcra_add_node_interference(struct lcra_state *l, unsigned i, unsigned cmask_i,
+                            unsigned j, unsigned cmask_j)
+ {
+@@ -156,17 +231,19 @@
+       }
+    }
+ 
+-   l->linear[j * l->node_count + i] |= constraint_fw;
+-   l->linear[i * l->node_count + j] |= constraint_bw;
++   lcra_row_add(&l->rows[j], i, constraint_fw);
++   lcra_row_add(&l->rows[i], j, constraint_bw);
+ }
+ 
+ static bool
+ lcra_test_linear(struct lcra_state *l, unsigned *solutions, unsigned i)
+ {
+-   unsigned *row = &l->linear[i * l->node_count];
++   const struct lcra_row *row = &l->rows[i];
+    signed constant = solutions[i];
+ 
+-   for (unsigned j = 0; j < l->node_count; ++j) {
++   for (unsigned e = 0; e < row->count; ++e) {
++      unsigned j = row->edges[e].node;
++
+       if (solutions[j] == ~0)
+          continue;
+ 
+@@ -175,7 +252,7 @@
+       if (lhs < -15 || lhs > 15)
+          continue;
+ 
+-      if (row[j] & (1 << (lhs + 15)))
++      if (row->edges[e].mask & (1 << (lhs + 15)))
+          return false;
+    }
+ 
+@@ -185,6 +262,8 @@
+ static bool
+ lcra_solve(struct lcra_state *l)
+ {
++   lcra_merge_rows(l);
++
+    for (unsigned step = 0; step < l->node_count; ++step) {
+       if (l->solutions[step] != ~0)
+          continue;
+@@ -238,18 +317,6 @@
+       l->spill_cost[node] = cost;
+ }
+ 
+-static unsigned
+-lcra_count_constraints(struct lcra_state *l, unsigned i)
+-{
+-   unsigned count = 0;
+-   unsigned *constraints = &l->linear[i * l->node_count];
+-
+-   for (unsigned j = 0; j < l->node_count; ++j)
+-      count += util_bitcount(constraints[j]);
+-
+-   return count;
+-}
+-
+ static signed
+ lcra_get_best_spill_node(struct lcra_state *l)
+ {
+@@ -266,7 +333,7 @@
+          continue;
+ 
+       /* Adapted from Chaitin's heuristic */
+-      float constraints = lcra_count_constraints(l, i);
++      float constraints = l->rows[i].constraints;
+       float cost = (l->spill_cost[i] + 1);
+       float benefit = constraints / cost;
+ 
+@@ -615,6 +682,9 @@
+     * interference by walking each block linearly. Take live_out at the
+     * end of each block and walk the block backwards. */
+ 
++   struct mir_live_walk walk;
++   mir_live_walk_init(&walk, ctx->temp_count);
++
+    mir_foreach_block(ctx, _blk) {
+       midgard_block *blk = (midgard_block *)_blk;
+ 
+@@ -656,8 +726,8 @@
+          }
+       }
+ 
+-      uint16_t *live =
+-         mem_dup(_blk->live_out, ctx->temp_count * sizeof(uint16_t));
++      const uint16_t *live = walk.live;
++      mir_live_walk_begin(&walk, blk);
+ 
+       mir_foreach_instr_in_block_rev(blk, ins) {
+          /* Mark all registers live after the instruction as
+@@ -666,20 +736,19 @@
+          unsigned dest = ins->dest;
+ 
+          if (dest < ctx->temp_count) {
+-            for (unsigned i = 0; i < ctx->temp_count; ++i) {
+-               if (live[i]) {
+-                  unsigned mask = mir_bytemask(ins);
+-                  lcra_add_node_interference(l, dest, mask, i, live[i]);
+-               }
++            unsigned mask = mir_bytemask(ins);
++
++            for (unsigned n = 0; n < walk.count; ++n) {
++               unsigned i = walk.nodes[n];
++               lcra_add_node_interference(l, dest, mask, i, live[i]);
+             }
+          }
+ 
+          /* Add blend shader interference: blend shaders might
+           * clobber r0-r3. */
+          if (ins->compact_branch && ins->writeout) {
+-            for (unsigned i = 0; i < ctx->temp_count; ++i) {
+-               if (!live[i])
+-                  continue;
++            for (unsigned n = 0; n < walk.count; ++n) {
++               unsigned i = walk.nodes[n];
+ 
+                for (unsigned j = 0; j < 4; j++) {
+                   lcra_add_node_interference(l, ctx->temp_count + j, 0xFFFF, i,
+@@ -689,11 +758,13 @@
+          }
+ 
+          /* Update live_in */
+-         mir_liveness_ins_update(live, ins, ctx->temp_count);
++         mir_live_walk_update(&walk, ins);
+       }
+ 
+-      free(live);
++      mir_live_walk_end(&walk);
+    }
++
++   mir_live_walk_fini(&walk);
+ }
+ 
+ static bool
+@@ -1489,6 +1560,7 @@
+    struct lcra_state *l = NULL;
+    bool spilled = false;
+    int iter_count = 1000; /* max iterations */
++   unsigned rounds = 0; /* of spilling */
+ 
+    /* Number of 128-bit slots in memory we've spilled into */
+    unsigned spill_count = DIV_ROUND_UP(ctx->info->tls_size, 16);
+@@ -1510,6 +1582,26 @@
+             return;
+          } else {
+             mir_spill_register(ctx, spill_node, l->spill_class, &spill_count);
++
++            /* A shader that spills once needs one node spilled; one that has
++             * been here many times needs hundreds, and each round costs a
++             * whole allocation: take more of them at a time. */
++            unsigned more = rounds < 8 || l->spill_class != REG_CLASS_WORK
++                               ? 0
++                               : MIN2(1u << ((rounds - 4) / 4), 32) - 1;
++
++            while (more--) {
++               lcra_set_node_spill_cost(l, spill_node, -1);
++               spill_node = mir_choose_spill_node(ctx, l);
++               if (spill_node == -1)
++                  break;
++
++               mir_compute_temp_count(ctx);
++               mir_spill_register(ctx, spill_node, l->spill_class,
++                                  &spill_count);
++            }
++
++            rounds++;
+          }
+       }
+ 
+diff -ru a/src/panfrost/compiler/midgard/midgard_schedule.c b/src/panfrost/compiler/midgard/midgard_schedule.c
+--- a/src/panfrost/compiler/midgard/midgard_schedule.c	2026-12-29 13:11:08.104183249 +0100
++++ b/src/panfrost/compiler/midgard/midgard_schedule.c	2026-12-29 13:11:08.124183245 +0100
+@@ -81,8 +81,27 @@
+ 
+ static void
+ mir_create_dependency_graph(midgard_instruction **instructions, unsigned count,
+-                            unsigned node_count)
++                            unsigned node_count, unsigned *local)
+ {
++   /* The tables hold the block's own nodes, numbered as they come, not the
++    * whole shader's: local[] says which is which, ~0 between blocks */
++   unsigned total_count = node_count;
++   node_count = 0;
++
++   for (unsigned i = 0; i < count; ++i) {
++      unsigned dest = instructions[i]->dest;
++
++      if (dest < total_count && local[dest] == ~0)
++         local[dest] = node_count++;
++
++      mir_foreach_src(instructions[i], s) {
++         unsigned src = instructions[i]->src[s];
++
++         if (src < total_count && local[src] == ~0)
++            local[src] = node_count++;
++      }
++   }
++
+    size_t sz = node_count * BYTE_COUNT;
+ 
+    struct util_dynarray *last_read = calloc(sizeof(struct util_dynarray), sz);
+@@ -113,10 +132,11 @@
+       mir_foreach_src((*instructions), s) {
+          unsigned src = instructions[i]->src[s];
+ 
+-         if (src < node_count) {
++         if (src < total_count) {
+             unsigned readmask =
+                mir_bytemask_of_read_components(instructions[i], src);
+-            add_dependency(last_write, src, readmask, instructions, i);
++            add_dependency(last_write, local[src], readmask, instructions,
++                           i);
+          }
+       }
+ 
+@@ -157,19 +177,19 @@
+          prev_ldst[idx] = i;
+       }
+ 
+-      if (dest < node_count) {
+-         add_dependency(last_read, dest, mask, instructions, i);
+-         add_dependency(last_write, dest, mask, instructions, i);
+-         mark_access(last_write, dest, mask, i);
++      if (dest < total_count) {
++         add_dependency(last_read, local[dest], mask, instructions, i);
++         add_dependency(last_write, local[dest], mask, instructions, i);
++         mark_access(last_write, local[dest], mask, i);
+       }
+ 
+       mir_foreach_src((*instructions), s) {
+          unsigned src = instructions[i]->src[s];
+ 
+-         if (src < node_count) {
++         if (src < total_count) {
+             unsigned readmask =
+                mir_bytemask_of_read_components(instructions[i], src);
+-            mark_access(last_read, src, readmask, i);
++            mark_access(last_read, local[src], readmask, i);
+          }
+       }
+    }
+@@ -197,6 +217,16 @@
+ 
+    free(last_read);
+    free(last_write);
++
++   for (unsigned i = 0; i < count; ++i) {
++      if (instructions[i]->dest < total_count)
++         local[instructions[i]->dest] = ~0;
++
++      mir_foreach_src(instructions[i], s) {
++         if (instructions[i]->src[s] < total_count)
++            local[instructions[i]->src[s]] = ~0;
++      }
++   }
+ }
+ 
+ /* Does the mask cover more than a scalar? */
+@@ -1428,7 +1458,8 @@
+  * While we go, tally about the bundle sizes to compute the block size. */
+ 
+ static void
+-schedule_block(compiler_context *ctx, midgard_block *block)
++schedule_block(compiler_context *ctx, midgard_block *block, unsigned *local,
++               uint16_t *liveness)
+ {
+    /* Copy list to dynamic array */
+    unsigned len = 0;
+@@ -1439,14 +1470,29 @@
+ 
+    /* Calculate dependencies and initial worklist */
+    unsigned node_count = ctx->temp_count + 1;
+-   mir_create_dependency_graph(instructions, len, node_count);
++   mir_create_dependency_graph(instructions, len, node_count, local);
+ 
+    /* Allocate the worklist */
+    size_t sz = BITSET_BYTES(len);
+    BITSET_WORD *worklist = calloc(sz, 1);
+-   uint16_t *liveness = calloc(node_count, 2);
+    mir_initialize_worklist(worklist, instructions, len);
+ 
++   /* The block's nodes as they are now: scheduling rewrites some, and what it
++    * wrote for them in liveness[] has to be zero again for the next block */
++   unsigned nr_nodes = 0;
++   unsigned *nodes =
++      malloc(len * (1 + ARRAY_SIZE(instructions[0]->src)) * sizeof(*nodes));
++
++   for (unsigned i = 0; i < len; ++i) {
++      if (instructions[i]->dest < node_count)
++         nodes[nr_nodes++] = instructions[i]->dest;
++
++      mir_foreach_src(instructions[i], s) {
++         if (instructions[i]->src[s] < node_count)
++            nodes[nr_nodes++] = instructions[i]->src[s];
++      }
++   }
++
+    /* Count the number of load/store instructions so we know when it's
+     * worth trying to schedule them in pairs. */
+    unsigned num_ldst = 0;
+@@ -1509,7 +1555,11 @@
+ 
+    free(instructions); /* Allocated by flatten_mir() */
+    free(worklist);
+-   free(liveness);
++
++   for (unsigned i = 0; i < nr_nodes; ++i)
++      liveness[nodes[i]] = 0;
++
++   free(nodes);
+ }
+ 
+ /* Insert moves to ensure we can register allocate load/store registers */
+@@ -1563,7 +1613,7 @@
+          if (src >= ctx->temp_count)
+             continue;
+ 
+-         if (!_blk->live_out[src])
++         if (!mir_live_out(blk, src))
+             continue;
+ 
+          unsigned temp = make_compiler_temp(ctx);
+@@ -1594,11 +1644,20 @@
+ 
+    mir_squeeze_index(ctx);
+ 
++   unsigned node_count = ctx->temp_count + 1;
++   unsigned *local = malloc(node_count * sizeof(*local));
++   uint16_t *liveness = calloc(node_count, sizeof(*liveness));
++   memset(local, ~0, node_count * sizeof(*local));
++
+    /* Lowering can introduce some dead moves */
+ 
+    mir_foreach_block(ctx, _block) {
+       midgard_block *block = (midgard_block *)_block;
+       midgard_opt_dead_move_eliminate(ctx, block);
+-      schedule_block(ctx, block);
++      assert(ctx->temp_count < node_count);
++      schedule_block(ctx, block, local, liveness);
+    }
++
++   free(local);
++   free(liveness);
+ }
+diff -ru a/src/panfrost/compiler/midgard/mir_promote_uniforms.c b/src/panfrost/compiler/midgard/mir_promote_uniforms.c
+--- a/src/panfrost/compiler/midgard/mir_promote_uniforms.c	2026-12-29 13:11:08.114183247 +0100
++++ b/src/panfrost/compiler/midgard/mir_promote_uniforms.c	2026-12-29 13:11:08.124183245 +0100
+@@ -158,38 +158,28 @@
+ }
+ 
+ static unsigned
+-mir_count_live(uint16_t *live, unsigned temp_count)
+-{
+-   unsigned count = 0;
+-
+-   for (unsigned i = 0; i < temp_count; ++i)
+-      count += util_bitcount(live[i]);
+-
+-   return count;
+-}
+-
+-static unsigned
+ mir_estimate_pressure(compiler_context *ctx)
+ {
+    mir_invalidate_liveness(ctx);
+    mir_compute_liveness(ctx);
+ 
+    unsigned max_live = 0;
++   struct mir_live_walk walk;
++   mir_live_walk_init(&walk, ctx->temp_count);
+ 
+    mir_foreach_block(ctx, _block) {
+       midgard_block *block = (midgard_block *)_block;
+-      uint16_t *live =
+-         mem_dup(block->live_out, ctx->temp_count * sizeof(uint16_t));
++      mir_live_walk_begin(&walk, block);
+ 
+       mir_foreach_instr_in_block_rev(block, ins) {
+-         unsigned count = mir_count_live(live, ctx->temp_count);
+-         max_live = MAX2(max_live, count);
+-         mir_liveness_ins_update(live, ins, ctx->temp_count);
++         max_live = MAX2(max_live, walk.bytes);
++         mir_live_walk_update(&walk, ins);
+       }
+ 
+-      free(live);
++      mir_live_walk_end(&walk);
+    }
+ 
++   mir_live_walk_fini(&walk);
+    return DIV_ROUND_UP(max_live, 16);
+ }
+ 

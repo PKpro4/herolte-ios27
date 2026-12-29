@@ -8,4 +8,6 @@ builds on [Scion-Project/scion-kernel](https://github.com/Scion-Project/scion-ke
 and [Cypsix/s8plus-ios](https://github.com/Cypsix/s8plus-ios), which the workflow fetches at fixed commits. Each keeps its own licence.
 
 `userside` holds the source of the phone's camera, flashlight and Bluetooth libraries for iOS 27; its workflow fetches Scion's camera
-sources at a fixed commit. Nothing here has been run on a phone yet.
+sources at a fixed commit. Nothing in `userside` has been run on a phone yet.
+
+`gpu` holds the Metal driver for the Mali-T880: patches to Scion's mali-metal and to Mesa 26.2.6's Midgard compiler, fetched by its workflow.
