@@ -53,6 +53,34 @@ for f in extra:                         # drivers only the S8+ has
     (scion / 's8plus').mkdir(exist_ok=True)
     shutil.copyfile(f, scion / 's8plus' / f.name); out.append(f's8plus/{f.name} {dst}')
 assert len(pieces) == 45, pieces
+
+# The S7's BCM4359 refuses more of Apple's 0xFCE2 family than the S9's chip, with the status alone. The reply handler most of
+# the family shares in bluetoothd (24B156, 0x1002a9348) drops a reply without return parameters before it tells whoever waits
+# ("Invalid data size 0"), and 15 s later bluetoothd restarts itself (VSCommandStall, SET_EXT_SCAN_LIMITS). So the refusal goes
+# up with the sub-command and seven zero bytes behind its status. bt_fce2=0: the status says done instead of refused.
+host = scion / 'drivers/bluetooth/bcm/hakios.bt_host.h'
+t = host.read_text()
+old = """		if (n < 0) {
+			return false;
+		}
+		bt_host_took("""
+assert t.count(old) == 1, 'hakios.bt_host.h has changed'
+t = t.replace(old, """		if (n < 0 && s->as == BT_VSC_APPLE_FAMILY && s->n >= 1) {
+			uint32_t refused = 1;
+#ifdef KERNEL
+			PE_parse_boot_argn("bt_fce2", &refused, sizeof(refused));
+#endif
+			memset(ret, 0, 8);
+			ret[0] = s->p[0];
+			bt_host_note(h, BT_DID_REFUSED, s->as, s->p[0], status, 0, refused ? "with its sub-command" : "but told it is done");
+			*len = bt_host_complete(out, h->credits, s->as, refused ? status : BT_ST_OK, ret, 8);
+			return true;
+		}
+		if (n < 0) {
+			return false;
+		}
+		bt_host_took(""")
+host.write_text(t)
 lst.write_text('\n'.join(out) + '\n')
 stage = scion / 'xnu/stage/90_s7.sh'
 stage.write_text('#!/bin/bash\nset -euo pipefail\n' + ''.join(
