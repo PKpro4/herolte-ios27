@@ -1,0 +1,403 @@
+diff --git a/bsd/dev/herolte_ufs.c b/bsd/dev/herolte_ufs.c
+index baafa53..91b4bae 100755
+--- a/bsd/dev/herolte_ufs.c
++++ b/bsd/dev/herolte_ufs.c
+@@ -43,6 +43,7 @@
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ #include <libkern/libkern.h>
++#include <libkern/OSByteOrder.h>
+ #include <machine/atomic.h>
+ #include <sys/msgbuf.h>
+ #include <sys/hakios.input.h>
+@@ -53,6 +54,7 @@
+ #include <sys/hakios.sweet_media.h>
+ #include <sys/hakios.xnu.h>
+ #include "herolte_ufs_wfilter.h"
++#include "herolte_ufs_more.h"
+ #include "herolte_ufs_priv.h"
+ 
+ #define REG_CAP         0x00
+@@ -99,8 +101,14 @@
+ #define PRDT_CHUNK      4096u                   /* Exynos PRDT_SET_SIZE(12) */
+ #define PRDT_MAX        (BOUNCE_SIZE / PRDT_CHUNK)
+ #define CMD_TIMEOUT_NS  (5ull * NSEC_PER_SEC)
+-#define CMD_SPIN_NS     (50ull * NSEC_PER_USEC)
+-#define CMD_SLEEP_NS    (200ull * NSEC_PER_USEC)
++#if defined(ARM64_BOARD_CONFIG_STARLTE)
++#define CMD_SPIN_NS(len)        (50ull * NSEC_PER_USEC)
++#define CMD_SLEEP_NS            (200ull * NSEC_PER_USEC)
++#else
++/* a small request is answered in about the time a sleep and a wake take: it is waited for awake, a large one is not */
++#define CMD_SPIN_NS(len)        ((len) <= 65536u ? 250ull * NSEC_PER_USEC : 50ull * NSEC_PER_USEC)
++#define CMD_SLEEP_NS            (100ull * NSEC_PER_USEC)
++#endif
+ 
+ struct utrd {
+ 	uint32_t dw0, dw1, dw2, dw3;
+@@ -150,6 +158,12 @@ static struct {
+ 	dev_t bdev;
+ 	bool ready;
+ } su;
++static struct herolte_ufs_more um;              /* the root volume's continuation in SYSTEM (herolte_ufs_more.h) */
++
++/* what the root volume's requests cost, said twice a minute (strategy, herolte_ufs_lock held) */
++static struct {
++	uint64_t reads, read_bytes, read_abs, writes, write_bytes, write_abs, most_abs, said_at;
++} ut;
+ 
+ static LCK_GRP_DECLARE(herolte_ufs_grp, "herolte_ufs");
+ LCK_MTX_DECLARE(herolte_ufs_lock, &herolte_ufs_grp);   /* herolte_ufs_priv.h: the persistent log takes it too */
+@@ -328,7 +342,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
+ 	    !ml_at_interrupt_context() && get_preemption_level() == 0;
+ 	uint64_t spin_until = 0, sleep_interval = 0;
+ 	if (sleepable) {
+-		nanoseconds_to_absolutetime(CMD_SPIN_NS, &spin_until);
++		nanoseconds_to_absolutetime(CMD_SPIN_NS(len), &spin_until);
+ 		spin_until += mach_absolute_time();
+ 		nanoseconds_to_absolutetime(CMD_SLEEP_NS, &sleep_interval);
+ 	}
+@@ -444,7 +458,8 @@ int
+ herolte_ufs_write_blocks(uint64_t lba, uint32_t count)
+ {
+ 	/* the decision is herolte_ufs_wf_allows()'s (herolte_ufs_wfilter.h, host-tested in tools/tests/herolte_ufs_wfilter) */
+-	if (!herolte_ufs_wf_allows(su.writable, su.first_block, su.nblocks, lba, count, BOUNCE_SIZE / UFS_BLOCK)) {
++	if (!herolte_ufs_wf_allows(su.writable, su.first_block, su.nblocks, lba, count, BOUNCE_SIZE / UFS_BLOCK) &&
++	    !(um.on && herolte_ufs_wf_allows(su.writable, um.first, um.nblocks, lba, count, BOUNCE_SIZE / UFS_BLOCK))) {
+ 		printf("HEROLTE UFS: refusing write of %u blocks at 0x%llx\n", count, lba);
+ 		return EPERM;
+ 	}
+@@ -581,6 +596,100 @@ ufs_find_partition(const char *want)
+ 	return ENOENT;
+ }
+ 
++#if !defined(ARM64_BOARD_CONFIG_STARLTE)
++/*
++ * Does the root volume go on in SYSTEM (herolte_ufs_more.h)? After ufs_find_partition(), lock held, before any write is
++ * allowed. Only reads.
++ */
++static void
++ufs_find_more(void)
++{
++	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	struct herolte_ufs_more_mark k;
++	uint64_t entry_lba = 0, sys_first = 0, sys_nblocks = 0;
++	uint32_t nent = 0, esz = 0, total = 0, crc = 0, bs = 0;
++	const char *why = NULL;
++
++	if (ufs_read_blocks(su.first_block, 1)) {
++		return;
++	}
++	if (b[1024] != 'H' || (b[1025] != 'X' && b[1025] != '+')) {
++		return;                         /* no volume to speak of */
++	}
++	memcpy(&bs, b + 1024 + 40, 4);
++	memcpy(&total, b + 1024 + 44, 4);
++	bs = OSSwapBigToHostInt32(bs);
++	total = OSSwapBigToHostInt32(total);
++	if (bs == UFS_BLOCK && total <= su.nblocks) {
++		return;                         /* as it always was */
++	}
++	if (bs != UFS_BLOCK) {
++		why = "its blocks are not 4096 bytes";
++	} else if (ufs_read_blocks(1, 1)) {
++		why = "the partition table was not read";
++	} else {
++		memcpy(&entry_lba, b + 72, 8);
++		memcpy(&nent, b + 80, 4);
++		memcpy(&esz, b + 84, 4);
++		if (!herolte_ufs_wf_gpt_ok(nent, esz, BOUNCE_SIZE) ||
++		    ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK)) {
++			why = "the partition table was not read";
++		}
++	}
++	for (uint32_t i = 0; why == NULL && i < nent; i++) {
++		char name[37];
++		uint64_t first, last;
++
++		herolte_ufs_wf_entry_name(b + (size_t)i * esz, name);
++		if (strcmp(name, "SYSTEM") != 0) {
++			continue;
++		}
++		memcpy(&first, b + (size_t)i * esz + 32, 8);
++		memcpy(&last, b + (size_t)i * esz + 40, 8);
++		if (sys_nblocks != 0) {
++			why = "two partitions are named SYSTEM";
++		} else if (last < first || !herolte_ufs_wf_window_ok(first, last - first + 1, su.disk_blocks) ||
++		    herolte_ufs_wf_overlap(first, last - first + 1, su.first_block, su.nblocks) ||
++		    herolte_ufs_wf_shares_protected(b, nent, esz, i, first, last - first + 1) >= 0) {
++			why = "SYSTEM's place in the partition table is not right";
++		} else {
++			sys_first = first;
++			sys_nblocks = last - first + 1;
++		}
++	}
++	if (why == NULL && sys_nblocks == 0) {
++		why = "there is no SYSTEM partition";
++	}
++	if (why == NULL && ufs_read_blocks(sys_first, 1)) {
++		why = "SYSTEM was not read";
++	}
++	if (why == NULL) {
++		memcpy(&k, b, sizeof(k));
++		struct herolte_ufs_more_mark z = k;
++		z.crc = 0;
++		crc = crc32(0, &z, sizeof(z));
++		if (!herolte_ufs_more_ok(&k, crc, su.first_block, su.nblocks, sys_first, sys_nblocks)) {
++			why = "SYSTEM's first block does not say so";
++		} else if (k.seam + k.data_nblocks != total) {
++			why = "the volume is not as long as SYSTEM's first block says";
++		}
++	}
++	if (why != NULL) {
++		printf("HEROLTE UFS: the root volume has %u blocks, USERDATA %llu, and %s: not written to\n", total, su.nblocks, why);
++		if (su.no_writes == NULL) {
++			su.no_writes = "the volume's second part is missing";
++		}
++		return;
++	}
++	um.seam = k.seam;
++	um.first = sys_first + k.data_first;
++	um.nblocks = k.data_nblocks;
++	um.on = true;
++	printf("HEROLTE UFS: the root volume goes on in SYSTEM: %llu MiB more from block 0x%llx, behind its block %llu\n",
++	    um.nblocks * UFS_BLOCK >> 20, um.first, um.seam);
++}
++#endif
++
+ /*
+  * hakios_ufs_read_partition() (sys/hakios.input.h): a GPT partition of LUN 0 read by name, for Scion's shared drivers.
+  * On this tree these names are given, and only ever READ (this function has no write path; the UFS write path checks every
+@@ -860,6 +969,37 @@ herolte_ufs_close(__unused dev_t dev, __unused int flags, __unused int devtype,
+ 	return 0;
+ }
+ 
++static void
++ufs_took(bool rd, uint32_t count, uint64_t began)
++{
++	uint64_t now = mach_absolute_time(), took = now - began, half, r_ns, w_ns, m_ns;
++
++	if (rd) {
++		ut.reads++;
++		ut.read_bytes += count;
++		ut.read_abs += took;
++	} else {
++		ut.writes++;
++		ut.write_bytes += count;
++		ut.write_abs += took;
++	}
++	ut.most_abs = MAX(ut.most_abs, took);
++	nanoseconds_to_absolutetime(30ull * NSEC_PER_SEC, &half);
++	if (now - ut.said_at < half) {
++		return;
++	}
++	absolutetime_to_nanoseconds(ut.read_abs, &r_ns);
++	absolutetime_to_nanoseconds(ut.write_abs, &w_ns);
++	absolutetime_to_nanoseconds(ut.most_abs, &m_ns);
++	if (ut.said_at) {
++		printf("HEROLTE UFS: since the last line: %llu reads, %llu KB in %llu ms; %llu writes, %llu KB in %llu ms; longest %llu us\n",
++		    ut.reads, ut.read_bytes >> 10, r_ns / NSEC_PER_MSEC, ut.writes, ut.write_bytes >> 10, w_ns / NSEC_PER_MSEC,
++		    m_ns / NSEC_PER_USEC);
++	}
++	bzero(&ut, sizeof(ut));
++	ut.said_at = now;
++}
++
+ static void
+ herolte_ufs_strategy(buf_t bp)
+ {
+@@ -867,7 +1007,7 @@ herolte_ufs_strategy(buf_t bp)
+ 	caddr_t vaddr = NULL;
+ 	uint64_t off = (uint64_t)buf_blkno(bp) * su.secsize;
+ 	uint32_t count = buf_count(bp);
+-	uint64_t part_bytes = su.nblocks * UFS_BLOCK;
++	uint64_t part_bytes = herolte_ufs_more_total(&um, su.nblocks) * UFS_BLOCK;
+ 
+ 	bool rd = buf_flags(bp) & B_READ;
+ 
+@@ -896,6 +1036,7 @@ herolte_ufs_strategy(buf_t bp)
+ 	}
+ #endif
+ 	lck_mtx_lock(&herolte_ufs_lock);
++	uint64_t began = mach_absolute_time();
+ 	for (uint32_t done = 0; done < count;) {
+ 		uint64_t pos = off + done;
+ 		uint64_t lba = pos / UFS_BLOCK;
+@@ -903,19 +1044,29 @@ herolte_ufs_strategy(buf_t bp)
+ 		uint32_t want = MIN(count - done, BOUNCE_SIZE - skip);
+ 		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
+ 		void *bounce = (void *)(su.dma + DMA_BOUNCE);
++		uint64_t at = 0;
++		uint32_t run = herolte_ufs_more_place(&um, su.first_block, su.nblocks, lba, blocks, &at);
++		if (run == 0) {
++			error = EINVAL;
++			break;
++		}
++		if (run < blocks) {             /* the rest of it is in the other partition: the next turn */
++			blocks = run;
++			want = run * UFS_BLOCK - skip;
++		}
+ 		if (rd) {
+-			error = ufs_read_blocks(su.first_block + lba, blocks);
++			error = ufs_read_blocks(at, blocks);
+ 			if (!error) {
+ 				memcpy(vaddr + done, (const char *)bounce + skip, want);
+ 			}
+ 		} else {
+ 			/* Partial device blocks at either end: read, merge, write back. */
+ 			if (skip || (want % UFS_BLOCK)) {
+-				error = ufs_read_blocks(su.first_block + lba, blocks);
++				error = ufs_read_blocks(at, blocks);
+ 			}
+ 			if (!error) {
+ 				memcpy((char *)bounce + skip, vaddr + done, want);
+-				error = herolte_ufs_write_blocks(su.first_block + lba, blocks);
++				error = herolte_ufs_write_blocks(at, blocks);
+ 			}
+ 		}
+ 		if (error) {
+@@ -924,6 +1075,7 @@ herolte_ufs_strategy(buf_t bp)
+ 		done += want;
+ 		buf_setresid(bp, count - done);
+ 	}
++	ufs_took(rd, count, began);
+ 	lck_mtx_unlock(&herolte_ufs_lock);
+ 	buf_unmap(bp);
+ 
+@@ -979,7 +1131,7 @@ herolte_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fla
+ 		*f = UFS_BLOCK;
+ 		return 0;
+ 	case DKIOCGETBLOCKCOUNT:
+-		*o = su.nblocks * UFS_BLOCK / su.secsize;
++		*o = herolte_ufs_more_total(&um, su.nblocks) * UFS_BLOCK / su.secsize;
+ 		return 0;
+ 	case DKIOCISWRITABLE:
+ 		*f = su.writable;
+@@ -1033,7 +1185,7 @@ herolte_ufs_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p
+ static int
+ herolte_ufs_psize(__unused dev_t dev)
+ {
+-	return su.ready ? (int)MIN(su.nblocks * UFS_BLOCK / su.secsize, INT_MAX) : -1;
++	return su.ready ? (int)MIN(herolte_ufs_more_total(&um, su.nblocks) * UFS_BLOCK / su.secsize, INT_MAX) : -1;
+ }
+ 
+ static int
+@@ -1208,7 +1360,11 @@ herolte_ufs_init(void)
+ 	PE_parse_boot_argn("ufsroot", want, sizeof(want));
+ 	uint32_t rw = 0;
+ 	PE_parse_boot_argn("ufsrw", &rw, sizeof(rw));
++#if defined(ARM64_BOARD_CONFIG_STARLTE)
+ 	uint32_t cache = 0, wait = 0;
++#else
++	uint32_t cache = 1, wait = 1;           /* the S7: no needless cache upkeep, and no core spinning for a long request */
++#endif
+ 	PE_parse_boot_argn("ufscache", &cache, sizeof(cache));
+ 	PE_parse_boot_argn("ufswait", &wait, sizeof(wait));
+ 	su.cache = (cache == 1);
+@@ -1252,6 +1408,11 @@ herolte_ufs_init(void)
+ 	if (!error) {
+ 		error = ufs_find_partition(want);
+ 	}
++#if !defined(ARM64_BOARD_CONFIG_STARLTE)
++	if (!error && strcmp(want, "USERDATA") == 0) {
++		ufs_find_more();
++	}
++#endif
+ 	lck_mtx_unlock(&herolte_ufs_lock);
+ 	if (error) {
+ 		return error;
+@@ -1276,7 +1437,7 @@ herolte_ufs_init(void)
+ 	su.writable = (rw != 0);
+ 	su.ready = true;
+ 	printf("HEROLTE UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
+-	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
++	    want, su.lun, su.first_block, herolte_ufs_more_total(&um, su.nblocks) * UFS_BLOCK >> 20,
+ 	    su.writable ? "read-write" : "read-only", su.dma_pa);
+ #if defined(ARM64_BOARD_CONFIG_STARLTE)
+ 	starlte_ufs_heartbeat_start();
+diff --git a/bsd/dev/herolte_ufs_more.h b/bsd/dev/herolte_ufs_more.h
+new file mode 100755
+index 0000000..5850d5d
+--- /dev/null
++++ b/bsd/dev/herolte_ufs_more.h
+@@ -0,0 +1,80 @@
++/*
++ * The Galaxy S7's root volume, continued on a second partition of the same LUN: the volume's blocks [0, seam) are USERDATA's
++ * own, as before, and [seam, seam + nblocks) lie in Android's SYSTEM partition, which iOS has no use for. What is behind the
++ * seam in USERDATA (the drop zone and the persistent log) is not part of the volume either way.
++ *
++ * Nothing is guessed: SYSTEM's first block says so (struct herolte_ufs_more_mark, written when the volume is made longer, in
++ * TWRP), with both partitions' places as they were then. A partition table that differs, a SYSTEM written over by Android, or
++ * a volume that is not exactly as long as the mark says: the continuation is not used, and a volume that needs it is not
++ * written to. Plain C without kernel headers, checked on a computer.
++ */
++#ifndef _HEROLTE_UFS_MORE_H_
++#define _HEROLTE_UFS_MORE_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define HEROLTE_UFS_MORE_MAGIC  0x3130455249374753ull   /* "SG7IRE01", little endian */
++
++struct herolte_ufs_more_mark {          /* little endian, at the first byte of SYSTEM */
++	uint64_t magic;
++	uint32_t version;               /* 1 */
++	uint32_t crc;                   /* crc32 of the 72 bytes, this field 0 */
++	uint64_t seam;                  /* the volume's first block that is not in USERDATA */
++	uint64_t user_first, user_nblocks;
++	uint64_t sys_first, sys_nblocks;
++	uint64_t data_first;            /* where the volume goes on, in blocks from SYSTEM's first */
++	uint64_t data_nblocks;
++};
++_Static_assert(sizeof(struct herolte_ufs_more_mark) == 72, "the mark is 72 bytes");
++
++struct herolte_ufs_more {
++	bool on;
++	uint64_t seam;                  /* in volume blocks */
++	uint64_t first, nblocks;        /* in the LUN's blocks */
++};
++
++/* The mark against the two partitions as the GPT has them now. crc: of the mark with its crc field 0 */
++static inline bool
++herolte_ufs_more_ok(const struct herolte_ufs_more_mark *k, uint32_t crc, uint64_t user_first, uint64_t user_nblocks,
++    uint64_t sys_first, uint64_t sys_nblocks)
++{
++	return k->magic == HEROLTE_UFS_MORE_MAGIC && k->version == 1 && k->crc == crc &&
++	    k->user_first == user_first && k->user_nblocks == user_nblocks &&
++	    k->sys_first == sys_first && k->sys_nblocks == sys_nblocks &&
++	    k->seam != 0 && k->seam <= user_nblocks &&
++	    k->data_first >= 1 && k->data_first < sys_nblocks &&
++	    k->data_nblocks != 0 && k->data_nblocks <= sys_nblocks - k->data_first;
++}
++
++/* The volume's length in blocks: with the continuation, or the root partition's */
++static inline uint64_t
++herolte_ufs_more_total(const struct herolte_ufs_more *m, uint64_t nblocks)
++{
++	return m->on ? m->seam + m->nblocks : nblocks;
++}
++
++/*
++ * Volume blocks [lba, lba + blocks): where the first one is on the LUN (*phys), and how many of them follow it there.
++ * 0: not in the volume.
++ */
++static inline uint32_t
++herolte_ufs_more_place(const struct herolte_ufs_more *m, uint64_t first, uint64_t nblocks, uint64_t lba, uint32_t blocks,
++    uint64_t *phys)
++{
++	uint64_t end = m->on ? m->seam : nblocks, at = first;
++
++	if (m->on && lba >= m->seam) {
++		lba -= m->seam;
++		end = m->nblocks;
++		at = m->first;
++	}
++	if (lba >= end) {
++		return 0;
++	}
++	*phys = at + lba;
++	return blocks <= end - lba ? blocks : (uint32_t)(end - lba);
++}
++
++#endif /* _HEROLTE_UFS_MORE_H_ */
