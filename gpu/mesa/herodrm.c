@@ -52,7 +52,8 @@ kern_return_t IOConnectCallMethod(io_connect_t connection, uint32_t selector,
 
 #define EXPORT __attribute__((visibility("default")))
 
-enum { SEL_PARAM, SEL_CREATE, SEL_FREE, SEL_MAP, SEL_SUBMIT, SEL_LOG, SEL_SURFACE_BO, SEL_SYNC_BO, SEL_HOST_BO, SEL_SUBMIT_LIST };
+enum { SEL_PARAM, SEL_CREATE, SEL_FREE, SEL_MAP, SEL_SUBMIT, SEL_LOG, SEL_SURFACE_BO, SEL_SYNC_BO, SEL_HOST_BO, SEL_SUBMIT_LIST,
+       SEL_FRAME_BEGIN, SEL_FRAME_END };
 
 #define MAX_BOS 4096
 
@@ -433,21 +434,24 @@ submit_now(uint64_t jc, uint64_t js)
 /*
  * herodrm_batch(1) (mali-metal): submits are held, and go to the kernel in one call -- at herodrm_flush(), at any other
  * request and any wait, or when the call has no more room. A pass is two jobs of some 0.4 ms and each call cost another
- * 0.13, 28 of them in a frame of the home screen. Called with the lock held. A kernel without the call gets them one at a time.
+ * 0.13, 28 of them in a frame of the home screen. A kernel without the call gets them one at a time.
+ *
+ * A call lasts as long as its jobs, so it is made with klock held and not the lock: the window server's drawing thread makes
+ * buffers for the next frame meanwhile. klock is taken before the lock is let go: the lists go in the order they were made.
  */
-#define HELD_MAX 14
+#define HELD_MAX 128
+#define HELD_CALL 14                    /* chains in one call (the kernel takes 16): seven passes */
+#define HELD_SEND 12                    /* herodrm_flush_full() */
+static pthread_mutex_t klock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t held[HELD_MAX];         /* the chain, and in bit 0 (it is 64-byte aligned) its slot */
 static unsigned held_n;
 static bool batch_on, batch_refused;
 
+/* with klock */
 static int
-flush_held(void)
+send_held(const uint64_t *held, unsigned n)
 {
-   const unsigned n = held_n;
    int r = 0;
-   held_n = 0;
-   if (!n)
-      return 0;
    if (n > 1 && !batch_refused) {
       uint64_t out[3] = {0};
       const uint64_t t0 = now_ns();
@@ -473,6 +477,25 @@ flush_held(void)
    return r;
 }
 
+/* What is held is done when this returns, and so is what another thread was sending. Called with the lock held, which is let go meanwhile. */
+static int
+flush_held(void)
+{
+   uint64_t list[HELD_MAX];
+   const unsigned n = held_n;
+   int r = 0;
+   memcpy(list, held, n * sizeof(list[0]));
+   held_n = 0;
+   pthread_mutex_lock(&klock);
+   pthread_mutex_unlock(&lock);
+   for (unsigned i = 0; i < n; i += HELD_CALL)
+      if (send_held(list + i, n - i < HELD_CALL ? n - i : HELD_CALL))
+         r = -1;
+   pthread_mutex_unlock(&klock);
+   pthread_mutex_lock(&lock);
+   return r;
+}
+
 EXPORT void
 herodrm_batch(int on)
 {
@@ -489,6 +512,42 @@ herodrm_flush(void)
    pthread_mutex_lock(&lock);
    flush_held();
    pthread_mutex_unlock(&lock);
+}
+
+/* A call's worth is held: send it. For the caller that holds no lock of its own meanwhile (mali-metal's drm_submit). */
+EXPORT void
+herodrm_flush_full(void)
+{
+   pthread_mutex_lock(&lock);
+   if (held_n >= HELD_SEND)
+      flush_held();
+   pthread_mutex_unlock(&lock);
+}
+
+/*
+ * A frame announced to the kernel (HeroGPU.cpp, FrameBegin): from now on the display may be given it, and shows it when
+ * herodrm_frame_end() has the ticket back, after its last job. 0: the kernel has no tickets (herogpu_overlap=0, or an older one).
+ */
+EXPORT uint64_t
+herodrm_frame_begin(void)
+{
+   static int refused;
+   uint64_t out = 0;
+   uint32_t n = 1;
+   if (__atomic_load_n(&refused, __ATOMIC_RELAXED) || !conn)
+      return 0;
+   const kern_return_t kr = IOConnectCallMethod(conn, SEL_FRAME_BEGIN, NULL, 0, NULL, 0, &out, &n, NULL, NULL);
+   if (!kr)
+      return out;
+   if (kr == (kern_return_t)0xe00002c7 && !__atomic_exchange_n(&refused, 1, __ATOMIC_RELAXED)) /* kIOReturnUnsupported */
+      herodrm_log("frames are not overlapped: the kernel gives no tickets");
+   return 0;
+}
+
+EXPORT void
+herodrm_frame_end(uint64_t ticket)
+{
+   IOConnectCallMethod(conn, SEL_FRAME_END, &ticket, 1, NULL, 0, NULL, NULL, NULL, NULL);
 }
 
 /*
@@ -608,7 +667,8 @@ drmIoctl(int fd, unsigned long request, void *arg)
       pthread_mutex_unlock(&lock);
       return fail(ENODEV);
    }
-   if (request != DRM_IOCTL_PANFROST_SUBMIT)
+   /* (a new buffer, or asking about one, has nothing to do with the jobs held) */
+   if (request == DRM_IOCTL_GEM_CLOSE || request == DRM_IOCTL_PANFROST_WAIT_BO || request == DRM_IOCTL_PANFROST_MADVISE)
       flush_held();
    switch (request) {
    case DRM_IOCTL_PANFROST_GET_PARAM: {

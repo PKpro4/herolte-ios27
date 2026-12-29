@@ -346,10 +346,10 @@ index 2b05e6c..bf17fcb 100644
     struct pan_ptr rsd = pan_pool_alloc_desc(&dev->state.base, RENDERER_STATE);
     if (!out->cs.code || !rsd.cpu)
 diff --git a/mali-metal/src/drm_gpu.c b/mali-metal/src/drm_gpu.c
-index 04f7517..c632e2d 100644
+index 04f7517..939ccb0 100644
 --- a/mali-metal/src/drm_gpu.c
 +++ b/mali-metal/src/drm_gpu.c
-@@ -37,13 +37,28 @@
+@@ -37,13 +37,31 @@
  #include "mali_metal.h"
  #include "xf86drm.h"
  
@@ -361,6 +361,9 @@ index 04f7517..c632e2d 100644
 +int starbite_drm_import_host(int fd, void *address, uint64_t size, uint32_t *handle);
 +void herodrm_batch(int on);
 +void herodrm_flush(void);
++void herodrm_flush_full(void);
++uint64_t herodrm_frame_begin(void);
++void herodrm_frame_end(uint64_t ticket);
 +#define mmap herodrm_mmap
 +#define munmap herodrm_munmap
 +#endif
@@ -378,7 +381,42 @@ index 04f7517..c632e2d 100644
  
  struct mm_drm_bo {
     uint32_t handle;
-@@ -511,7 +526,19 @@ drm_wait(void *impl, uint64_t seqno, uint64_t timeout_ns)
+@@ -67,6 +85,7 @@ struct mm_drm_gpu {
+    uint32_t vtc_sync;
+    uint32_t syncobj[MM_DRM_MAX_INFLIGHT]; /* per submission, the fragment chain's */
+    uint64_t seqno;
++   uint64_t flushed; /* MM_HERODRM: done up to this one, as its flush returned (a flush lasts as long as the jobs) */
+    /* The buffer list and the sync objects: buffers come and go on the encoding threads while the completion
+     * threads submit. */
+    pthread_mutex_t lock;
+@@ -462,6 +481,9 @@ drm_submit(void *impl, uint64_t vtc_jc, uint64_t frag_jc, uint64_t *seqno)
+    ok = true;
+ out:
+    pthread_mutex_unlock(&g->lock);
++#ifdef MM_HERODRM
++   herodrm_flush_full(); /* (not under the lock: the call lasts as long as the jobs, and others make buffers meanwhile) */
++#endif
+    return ok;
+ }
+ 
+@@ -472,6 +494,7 @@ drm_wait(void *impl, uint64_t seqno, uint64_t timeout_ns)
+    pthread_mutex_lock(&g->lock);
+    const uint64_t last = g->seqno;
+    uint32_t h = g->syncobj[seqno % MM_DRM_MAX_INFLIGHT];
++   const bool done = seqno <= g->flushed; /* (asking the kernel again would wait for the next frame's jobs) */
+    pthread_mutex_unlock(&g->lock);
+    if (seqno == 0 || seqno > last) {
+       mm_set_error("mali-metal: no submission %llu", (unsigned long long)seqno);
+@@ -488,7 +511,7 @@ drm_wait(void *impl, uint64_t seqno, uint64_t timeout_ns)
+       t = (int64_t)timeout_ns > INT64_MAX - now ? INT64_MAX : now + (int64_t)timeout_ns;
+    }
+    const uint64_t t0 = now_us();
+-   const int r = drmSyncobjWait(g->fd, &h, 1, t, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
++   const int r = done ? 0 : drmSyncobjWait(g->fd, &h, 1, t, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
+    const int err = r ? errno : 0;
+    pthread_mutex_lock(&g->lock);
+    g->stats.waits++;
+@@ -511,7 +534,52 @@ drm_wait(void *impl, uint64_t seqno, uint64_t timeout_ns)
     return 0;
  }
  
@@ -386,19 +424,52 @@ index 04f7517..c632e2d 100644
 +static void
 +drm_flush(void *impl)
 +{
-+   (void)impl;
++   struct mm_drm_gpu *g = impl;
++   pthread_mutex_lock(&g->lock);
++   const uint64_t n = g->seqno;
++   pthread_mutex_unlock(&g->lock);
 +   herodrm_flush();
++   pthread_mutex_lock(&g->lock);
++   if (g->flushed < n)
++      g->flushed = n;
++   pthread_mutex_unlock(&g->lock);
++}
++
++/* The window server only: nobody but the display knows of the tickets. MM_OVERLAP=0: as before. */
++static uint64_t
++drm_frame_begin(void *impl)
++{
++   static int on = -1;
++   (void)impl;
++   if (on < 0) {
++      const char *v = getenv("MM_OVERLAP");
++#ifdef __APPLE__
++      on = !(v && *v == '0') && !strcmp(getprogname(), "backboardd");
++#else
++      on = v && *v == '1';
++#endif
++   }
++   return on ? herodrm_frame_begin() : 0;
++}
++
++static void
++drm_frame_end(void *impl, uint64_t ticket)
++{
++   (void)impl;
++   herodrm_frame_end(ticket);
 +}
 +#endif
 +
  static const struct mm_gpu_ops drm_ops = {
 +#ifdef MM_HERODRM
 +   .flush = drm_flush,
++   .frame_begin = drm_frame_begin,
++   .frame_end = drm_frame_end,
 +#endif
     .bo_new = drm_bo_new,
     .bo_import = drm_bo_import,
     .bo_free = drm_bo_free,
-@@ -544,6 +571,9 @@ mm_drm_gpu_open(void)
+@@ -544,6 +612,9 @@ mm_drm_gpu_open(void)
        free(g);
        return NULL;
     }
@@ -2329,16 +2400,21 @@ index 0a4d4d3..23a3f02 100755
  src/panfrost/compiler/bifrost/libpanfrost_bifrost_disasm.a src/panfrost/compiler/bifrost/valhall/libpanfrost_valhall_disasm.a
  src/panfrost/compiler/midgard/libpanfrost_midgard_disasm.a
 diff --git a/native-metal/include/mm_gpu.h b/native-metal/include/mm_gpu.h
-index 74ed912..d0b4725 100644
+index 74ed912..5713944 100644
 --- a/native-metal/include/mm_gpu.h
 +++ b/native-metal/include/mm_gpu.h
-@@ -55,6 +55,9 @@ struct mm_gpu_ops {
+@@ -55,6 +55,14 @@ struct mm_gpu_ops {
     /* This imported memory is the IOSurface with that ID. NULL where the GPU's jobs all come one after the other, so that
      * nobody sees a surface half drawn. */
     void (*bo_surface)(void *impl, const struct mm_bo *bo, uint32_t surface);
 +   /* The submissions made so far reach the GPU by the time this returns: a backend may hold them to send several at once.
 +    * NULL where submit does that itself. A wait does it too. */
 +   void (*flush)(void *impl);
++   /* The window server's frames, where a submission lasts as long as its jobs: a ticket (0: none, or not the window
++    * server) says that a frame is about to be submitted. The kernel's display then shows whatever is given to it from now on
++    * only when the ticket is back, so the frame is "scheduled" at once and the next one is prepared meanwhile. May be NULL. */
++   uint64_t (*frame_begin)(void *impl);
++   void (*frame_end)(void *impl, uint64_t ticket);
  };
  
  struct mm_gpu {
@@ -2853,7 +2929,7 @@ index 393ce61..83899b0 100644
        mo_pass_changed(&cb->passes[i], i, cb, true);
        if (has_seqno && waited == 0 && status == 4)
 diff --git a/native-metal/src/queue/threads.c b/native-metal/src/queue/threads.c
-index 6b1e4c5..96db70c 100644
+index 6b1e4c5..92c5e65 100644
 --- a/native-metal/src/queue/threads.c
 +++ b/native-metal/src/queue/threads.c
 @@ -145,6 +145,8 @@ mo_run_synced_cb(NmbCommandBuffer *cb)
@@ -2865,13 +2941,26 @@ index 6b1e4c5..96db70c 100644
        if (status == 4 && i == cb->nr_passes)
           mo_scheduled(cb);
        status = mo_retire_passes(cb, gpu, fake, first, i, last_seqno, has_seqno, status, &hang_logged);
-@@ -226,6 +228,9 @@ mo_submit_thread(void *arg)
+@@ -212,6 +214,10 @@ mo_submit_thread(void *arg)
+          cb->gpu_start = mo_now();
+          const uint32_t limit = mm_switch_pass_limit();
+          const unsigned sync_end = cb->nr_passes < limit ? cb->nr_passes : limit;
++         /* the display waits for the ticket: whoever waits for "scheduled" goes on with the next frame now */
++         const uint64_t ticket = cb->nr_passes && gpu->ops->frame_begin ? gpu->ops->frame_begin(gpu->impl) : 0;
++         if (ticket)
++            mo_scheduled(cb);
+          mo_sync_segment(cb, gpu, 0, sync_end, false);
+          for (unsigned i = 0; i < cb->nr_passes; i++) {
+             if (i >= limit)
+@@ -226,6 +232,11 @@ mo_submit_thread(void *arg)
              cb->submitted_passes = i + 1;
              mo_state(q, MO_ROLE_SUBMIT, MO_SUBMITTING, cb->ticket);
           }
 +         /* before anybody is told it is scheduled: the compositor then shows the surface */
 +         if (cb->has_gpu_wait && gpu->ops->flush)
 +            gpu->ops->flush(gpu->impl);
++         if (ticket)
++            gpu->ops->frame_end(gpu->impl, ticket);
           mo_scheduled(cb);
        }
        /* from here the completion thread owns it (it may destroy it, released, after its handlers) */
