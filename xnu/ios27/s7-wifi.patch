@@ -79,7 +79,7 @@ new file mode 100644
 index 0000000..0d5b248
 --- /dev/null
 +++ b/bsd/dev/herolte_wifi27.c
-@@ -0,0 +1,2312 @@
+@@ -0,0 +1,2368 @@
 +/*
 + * The Galaxy S7 (HEROLTE, SM-G930F, Exynos 8890) on iOS 27: the Wi-Fi of the S7's iOS 16 kernel (xnu patches 0308 to 0315,
 + * its bsd/dev/herolte_wifi.c), over the station and network layer this kernel already has (hakios.sta.c, hakios.net.c,
@@ -484,6 +484,7 @@ index 0000000..0d5b248
 +static bool hw_resp_seen;
 +static unsigned hw_ssids;
 +static bool hw_link, hw_keyed;
++static bool hw_left, hw_refused;                /* iOS left the network; the passphrase was wrong: hw_keep() lets it be */
 +static int hw_joined;
 +static char hw_ssid_seen[48][33];
 +static uint8_t hw_mac[6], hw_bssid[6];
@@ -1633,6 +1634,7 @@ index 0000000..0d5b248
 +	}
 +	int err = hw_ioctl(on ? WLC_UP : WLC_DOWN, NULL, &one, 4, NULL, 0);
 +	if (err == 0) {
++		hw_left = false;
 +		hw_phase = on ? HAKIOS_STA_IDLE : HAKIOS_STA_OFF;
 +	}
 +	lck_mtx_unlock(&hw_lock);
@@ -1688,6 +1690,8 @@ index 0000000..0d5b248
 +		each(&hw_heard[i], context);
 +	}
 +}
++
++#define HW_JOIN_TRIES 5
 +
 +/*
 + * brcmf_cfg80211_connect() as wpa_supplicant drives it: WPA2-PSK with our RSN element (or an open network), the handshake
@@ -1768,14 +1772,36 @@ index 0000000..0d5b248
 +	lck_mtx_unlock(&hw_lock);
 +
 +	/* the service thread does the handshake */
-+	for (unsigned t = 0; ssid_err == 0 && t < 2000 && !(hw_link && (open || hw_keyed)) && hw_mic_bad < 2 && hw_joined >= 0; t++) {
++	unsigned tries = 1;
++	for (unsigned t = 0; ssid_err == 0 && t < 2000 && !(hw_link && (open || hw_keyed)) && hw_mic_bad < 2; t++) {
++		if (hw_joined < 0) {
++			/* a weak network's answers are missed now and then (status 3, no networks): ask again */
++			if (tries == HW_JOIN_TRIES) {
++				break;
++			}
++			IOSleep(400);
++			t += 40;
++			lck_mtx_lock(&hw_lock);
++			if (hw_phase != HAKIOS_STA_JOINING) {
++				lck_mtx_unlock(&hw_lock);
++				break;
++			}
++			tries++;
++			hw_joined = 0;
++			ssid_err = hw_ioctl(WLC_SET_SSID, NULL, join_params, sizeof(join_params), NULL, 0);
++			lck_mtx_unlock(&hw_lock);
++		}
 +		IOSleep(10);
++	}
++	if (tries > 1) {
++		printf("HEROLTE WIFI: asked for the network %u times\n", tries);
 +	}
 +	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 +	lck_mtx_lock(&hw_lock);
 +	if (ssid_err == 0 && hw_link && (open || hw_keyed)) {
 +		uint8_t rssi[12] = { 0 }, bssid[6] = { 0 };
 +		hw_phase = HAKIOS_STA_JOINED;
++		hw_left = hw_refused = false;
 +		if (hw_ioctl(WLC_GET_BSSID, NULL, NULL, 0, bssid, sizeof(bssid)) == 0) {
 +			memcpy(hw_target.bssid, bssid, 6);
 +		}
@@ -1797,6 +1823,7 @@ index 0000000..0d5b248
 +		printf("HEROLTE WIFI: power save: %d\n", hw_ioctl(WLC_SET_PM, NULL, &pm, 4, NULL, 0));
 +	} else {
 +		error = hw_mic_bad >= 2 ? EAUTH : ETIMEDOUT;
++		hw_refused = error == EAUTH;
 +		printf("HEROLTE WIFI: not connected after %llu ms: link %d, keys %d, join %d, wrong MICs %u\n", (unsigned long long)(ns / 1000000), hw_link, hw_keyed,
 +		    hw_joined, hw_mic_bad);
 +		hw_leave_locked();
@@ -1811,6 +1838,7 @@ index 0000000..0d5b248
 +	lck_mtx_lock(&hw_lock);
 +	if (hw_phase >= HAKIOS_STA_JOINING) {
 +		printf("HEROLTE WIFI: leaving the network\n");
++		hw_left = true;
 +	}
 +	hw_leave_locked();
 +	lck_mtx_unlock(&hw_lock);
@@ -1975,6 +2003,30 @@ index 0000000..0d5b248
 +	hw_wipe(text, sizeof(text));
 +}
 +
++/*
++ * The standing network again while there is none: the radio on, nobody joining or scanning, iOS not having left it. The file
++ * is read each time, so the passphrase stays in no memory. After 10 s, then 20, then every 45.
++ */
++static void
++hw_keep(__unused void *arg, __unused wait_result_t wr)
++{
++	unsigned idle = 0, turns = 0;
++	for (;;) {
++		IOSleep(1000);
++		if (hw_phase != HAKIOS_STA_IDLE || hw_left || hw_refused) {
++			idle = hw_phase == HAKIOS_STA_IDLE ? idle : 0;
++			turns = hw_phase == HAKIOS_STA_JOINED ? 0 : turns;
++			continue;
++		}
++		if (++idle >= (turns == 0 ? 10u : turns == 1 ? 20u : 45u)) {
++			idle = 0;
++			turns++;
++			printf("HEROLTE WIFI: no network: the standing one again (turn %u)\n", turns);
++			hw_standing();
++		}
++	}
++}
++
 +/* The firmware is up: the station is offered to iOS, and the chip has a thread of its own from now on. */
 +static void
 +hw_station_start(void)
@@ -2012,6 +2064,10 @@ index 0000000..0d5b248
 +	hakios_sta_attach(&hw_sta_ops);
 +	printf("HEROLTE WIFI: the station is iOS's%s\n", hw_en0 ? ", behind en0" : " (BUT THERE IS NO EN0)");
 +	hw_standing();
++	if (kernel_thread_start(hw_keep, NULL, &thread) == KERN_SUCCESS) {
++		thread_set_thread_name(thread, "herolte-wifi-keep");
++		thread_deallocate(thread);
++	}
 +}
 +
 +/*

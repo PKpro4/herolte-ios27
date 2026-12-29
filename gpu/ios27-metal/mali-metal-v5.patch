@@ -2657,6 +2657,69 @@ index 6b1e4c5..96db70c 100644
           mo_scheduled(cb);
        }
        /* from here the completion thread owns it (it may destroy it, released, after its handlers) */
+diff --git a/tools/mesa/air/air_intrinsics.c b/tools/mesa/air/air_intrinsics.c
+index 6a41927..8dba2c3 100644
+--- a/tools/mesa/air/air_intrinsics.c
++++ b/tools/mesa/air/air_intrinsics.c
+@@ -1093,17 +1093,17 @@ llvm_op(struct air_ctx *c, const struct air_inst *in, const char *name)
+       uint64_t bytes;
+       if (!air_const_uint(in->operands[3], &bytes))
+          return air_error(c, "intrinsic: memcpy of a run-time length");
+-      /* in 4-byte pieces, which is what every memcpy in the corpus is a
+-       * multiple of (they copy float vectors out of constant buffers)
++      /* in 4-byte pieces, or in smaller ones where the length says that what is
++       * copied is made of smaller parts (Pride's particles: 14 bytes of halves):
++       * a structure's size is a multiple of its alignment
+        */
+-      if (bytes % 4)
+-         return air_error(c, "intrinsic: memcpy of %u bytes", (unsigned)bytes);
+-      for (uint64_t off = 0; off < bytes; off += 4) {
++      const unsigned piece = bytes % 4 == 0 ? 4 : bytes % 2 == 0 ? 2 : 1;
++      const struct air_type part = { .kind = AIR_TYPE_INT, .bits = 8 * piece };
++      for (uint64_t off = 0; off < bytes; off += piece) {
+          struct air_ptr s = air_ptr_add(c, src->ptr, nir_imm_int(&c->b, off));
+          struct air_ptr d = air_ptr_add(c, dst->ptr, nir_imm_int(&c->b, off));
+-         static const struct air_type u32 = { .kind = AIR_TYPE_INT, .bits = 32 };
+-         nir_def *v = air_load_ptr(c, s, &u32, 4);
+-         if (!v || !air_store_ptr(c, d, v, 4))
++         nir_def *v = air_load_ptr(c, s, &part, piece);
++         if (!v || !air_store_ptr(c, d, v, piece))
+             return false;
+       }
+       return true;
+@@ -2196,6 +2196,32 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
+       }
+    }
+ 
++   /* air.pack.unorm.rgb10a2.v4f{16,32} (the camera's kernelPack10BitY): the
++    * same lowering as rgb565 above, with that table's row for 1010102: widths
++    * {10, 10, 10, 2}, shifts {0, 10, 20, 30}.
++    */
++   if (!strcmp(op, "pack") && n.num >= 3 && !strcmp(n.part[1], "unorm") &&
++       !strcmp(n.part[2], "rgb10a2")) {
++      nir_def *v = in->num_operands > 1 ? air_get_ssa(c, in->operands[1]) : NULL;
++      if (!v)
++         return false;
++      if (v->num_components != 4)
++         return air_error(c, "intrinsic: %s of %u components", name, v->num_components);
++      if (v->bit_size != 32)
++         v = nir_f2f32(&c->b, v);
++      const unsigned was = c->b.fp_math_ctrl;
++      c->b.fp_math_ctrl = nir_fp_exact;
++      nir_def *acc = nir_imm_int(&c->b, 0);
++      for (unsigned i = 0; i < 4; i++) {
++         nir_def *f = nir_fsat(&c->b, nir_channel(&c->b, v, i));
++         f = nir_fround_even(&c->b, nir_fmul_imm(&c->b, f, i == 3 ? 3.0 : 1023.0));
++         acc = nir_ior(&c->b, acc, nir_ishl_imm(&c->b, nir_f2u32(&c->b, f), 10 * i));
++      }
++      c->b.fp_math_ctrl = was;
++      air_set(c, &in->base, air_val_ssa(c, acc));
++      return true;
++   }
++
+    if (!strcmp(op, "pack"))
+       return air_error(c, "intrinsic: %s -- of Apple's pack family only "
+                           "unorm.rgb565 is translated, because only it occurs; "
 diff --git a/tools/mesa/air/air_private.h b/tools/mesa/air/air_private.h
 index 6c228ab..015a99c 100644
 --- a/tools/mesa/air/air_private.h
@@ -2681,7 +2744,7 @@ index 6c228ab..015a99c 100644
      * each: a second call of one meets the same air_function, so translate_callee's cache applies. */
     struct air_linked_module {
 diff --git a/tools/mesa/air/air_to_nir.c b/tools/mesa/air/air_to_nir.c
-index e8c2182..067a56a 100644
+index e8c2182..2003f23 100644
 --- a/tools/mesa/air/air_to_nir.c
 +++ b/tools/mesa/air/air_to_nir.c
 @@ -926,6 +926,65 @@ ptr_offset(struct air_ctx *c, struct air_ptr ptr)
@@ -2859,7 +2922,25 @@ index e8c2182..067a56a 100644
     }
     if (ok)
        ok = translate_body(c);
-@@ -6147,6 +6239,61 @@ agg_phi_store(struct air_ctx *c, const struct air_val *regs, const struct air_va
+@@ -6034,11 +6126,15 @@ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *li
+       if (undef_operand(in->operands[k]))
+          continue;
+       struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
+-      if (!e) {
++      if (!e && in->operands[k]->kind == AIR_VALUE_INSTRUCTION) {
+          carried = true;   /* over a loop edge: stored, and checked, when the edge is */
+          continue;
+       }
+-      struct air_val *v = e->data;
++      /* a global (a sampler the shader declares itself: colorCubeFragment2D)
++       * comes from no block, and this may be its first use */
++      struct air_val *v = e ? e->data : air_get(c, in->operands[k]);
++      if (!v)
++         return false;
+       if (!v || v->kind != AIR_VAL_PTR)
+          return air_error(c, "instruction: a phi of pointers one of whose operands is "
+                              "%s", v && v->kind == AIR_VAL_PTR_SELECT
+@@ -6147,6 +6243,61 @@ agg_phi_store(struct air_ctx *c, const struct air_val *regs, const struct air_va
     return true;
  }
  
@@ -2921,7 +3002,7 @@ index e8c2182..067a56a 100644
  static bool
  translate_body(struct air_ctx *c)
  {
-@@ -6228,6 +6375,21 @@ translate_body(struct air_ctx *c)
+@@ -6228,6 +6379,21 @@ translate_body(struct air_ctx *c)
      * block of `order` live: a module that folds nothing gets exactly the old
      * behaviour, because then every edge of every branch is taken.
      */
@@ -2943,7 +3024,7 @@ index e8c2182..067a56a 100644
     bool *live = rzalloc_array(c->mem_ctx, bool, MAX2(f->num_blocks, 1));
     if (num_order)
        live[order[0]] = true;
-@@ -6246,10 +6408,19 @@ translate_body(struct air_ctx *c)
+@@ -6246,10 +6412,19 @@ translate_body(struct air_ctx *c)
     for (unsigned i = 0; i < f->num_blocks; i++)
        taken_succ[i] = -1;
  
@@ -2964,7 +3045,7 @@ index e8c2182..067a56a 100644
        const struct air_block *blk = &f->blocks[bi];
        nir_block *nb = nir_block_of(c, blk);
        c->b.cursor = nir_after_block(nb);
-@@ -6265,6 +6436,17 @@ translate_body(struct air_ctx *c)
+@@ -6265,6 +6440,17 @@ translate_body(struct air_ctx *c)
              continue;
           }
           struct hash_entry *e = _mesa_hash_table_search(c->phi_regs, in);
@@ -2982,7 +3063,7 @@ index e8c2182..067a56a 100644
           if (in->base.type->kind == AIR_TYPE_STRUCT || in->base.type->kind == AIR_TYPE_ARRAY) {
              air_set(c, &in->base, agg_phi_load(c, e->data));
              continue;
-@@ -6336,6 +6518,8 @@ translate_body(struct air_ctx *c)
+@@ -6336,6 +6522,8 @@ translate_body(struct air_ctx *c)
                 taken_succ[bi] = (int)to->index;
                 nir_goto(&c->b, nir_block_of(c, to));
              } else {
@@ -2991,7 +3072,7 @@ index e8c2182..067a56a 100644
                 live[term->targets[0]->index] = true;
                 live[term->targets[1]->index] = true;
                 nir_goto_if(&c->b, nir_block_of(c, term->targets[0]), cond,
-@@ -6400,6 +6584,8 @@ translate_body(struct air_ctx *c)
+@@ -6400,6 +6588,8 @@ translate_body(struct air_ctx *c)
              nir_goto(&c->b, nir_block_of(c, (struct air_block *)to));
              break;
           }
@@ -3000,7 +3081,7 @@ index e8c2182..067a56a 100644
           for (unsigned k = 0; k < term->num_targets; k++)
              live[term->targets[k]->index] = true;
           nir_block *deflt = nir_block_of(c, term->targets[0]);
-@@ -6438,6 +6624,8 @@ translate_body(struct air_ctx *c)
+@@ -6438,6 +6628,8 @@ translate_body(struct air_ctx *c)
           return air_error(c, "instruction: block %u ends with opcode %u", bi, term->op);
        }
  
@@ -3009,7 +3090,19 @@ index e8c2182..067a56a 100644
        /* The same reason as inside the instruction loop, for the TERMINATOR,
         * which is translated here and not there. Without this a refusal raised
         * while building a switch's case constants was only noticed at the first
-@@ -7098,6 +7286,29 @@ materialise_globals(struct air_ctx *c)
+@@ -6490,7 +6682,10 @@ translate_body(struct air_ctx *c)
+                 */
+                struct hash_entry *pe = _mesa_hash_table_search(c->values, &in->base);
+                struct hash_entry *oe = _mesa_hash_table_search(c->values, in->operands[k]);
+-               const struct air_val *pv = pe ? pe->data : NULL, *ov = oe ? oe->data : NULL;
++               const struct air_val *pv = pe ? pe->data : NULL;
++               const struct air_val *ov = oe ? oe->data
++                                          : in->operands[k]->kind != AIR_VALUE_INSTRUCTION
++                                             ? air_get(c, in->operands[k]) : NULL;
+                if (!pv || !ov || ov->kind != AIR_VAL_PTR || ov->ptr.class != pv->ptr.class ||
+                    ov->ptr.binding != pv->ptr.binding || ov->ptr.is_image != pv->ptr.is_image)
+                   return air_error(c, "instruction: a phi of pointers whose operand over "
+@@ -7098,6 +7293,29 @@ materialise_globals(struct air_ctx *c)
   * this is where a function constant turns into the program-scope variable the
   * body reads (AV1SW computes kPixelShift from kBitDepth that way).
   */
@@ -3039,7 +3132,7 @@ index e8c2182..067a56a 100644
  static void
  run_static_initializers(struct air_ctx *c)
  {
-@@ -7472,8 +7683,11 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
+@@ -7472,8 +7690,11 @@ air_to_nir(void *mem_ctx, const void *bitcode, size_t size, const char *entry_po
     }
     if (!c.error[0])
        materialise_globals(&c);
