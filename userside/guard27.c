@@ -20,7 +20,7 @@
  * In audiomxd: whether the sound plug-in was taken, and if not, why.
  *
  * In any other program, only when /private/var/herolte/sample says 1 (test packages): its busy threads, 6 and 12 s after
- * its start, and all of them at 20 s. In cameracaptured and backboardd instead, at the tour's step "stacks": a profile.
+ * its start, and all of them at 20 s. In cameracaptured, backboardd and iconservicesagent instead, at the tour's step "stacks": a profile.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
@@ -848,7 +848,7 @@ guard_init(void)
 		(void)read(wanted, &yes, 1);
 		close(wanted);
 	}
-	if (!strcmp(getprogname(), "cameracaptured") || !strcmp(getprogname(), "backboardd")) {
+	if (!strcmp(getprogname(), "cameracaptured") || !strcmp(getprogname(), "backboardd") || !strcmp(getprogname(), "iconservicesagent")) {
 		if (yes == '1') {
 			stacks_when_asked(-1);          /* the tour's step "stacks" */
 		}
