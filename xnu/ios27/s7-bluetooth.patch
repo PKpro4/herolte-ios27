@@ -1,0 +1,682 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 1bc6267..1d1ad4f 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -187,6 +187,7 @@ bsd/dev/herolte_stubs.c	optional scion_generic_arm64
+ bsd/dev/herolte_extras.c	optional scion_generic_arm64
+ bsd/dev/herolte_cam27.c	optional scion_generic_arm64
+ bsd/dev/herolte_bright27.c	optional scion_generic_arm64
++bsd/dev/herolte_bt27.c	optional scion_generic_arm64
+ bsd/dev/a5xelte_keys.c	optional scion_generic_arm64
+ bsd/dev/a5xelte_touch.c	optional scion_generic_arm64
+ bsd/dev/sweet_sample.c	optional scion_generic_arm64
+diff --git a/bsd/dev/herolte_bt27.c b/bsd/dev/herolte_bt27.c
+new file mode 100644
+index 0000000..5eae653
+--- /dev/null
++++ b/bsd/dev/herolte_bt27.c
+@@ -0,0 +1,602 @@
++/*
++ * The Galaxy S7 (HEROLTE, SM-G930F, Exynos 8890) on iOS 27: the BCM4359's Bluetooth on UART1. This file is the phone's
++ * half ("back end") of the shared Broadcom layer (hakios.bcm_bt.h): the UART, the chip's power lines, where its patch
++ * and address are. The HCI conversation, the patch download, the ttys, com.apple.uart.bluetooth and the "bluetooth"
++ * registry entry are the shared layer's.
++ *
++ *   herobt=1     bring the chip up, patch it, hand it to iOS (the shared layer's step 7)
++ *   herobt=2     look only: clocks and pins as found, nothing written
++ *   herobt=5 6   stop after the ROM's version (5) or after the patch (6), then the chip off again
++ *   herobt_ver=1 once the chip is up, Read Local Version answers as BCM4357B1 (the iOS 16 kernel's rewrite, 0435)
++ *   default 0: nothing is mapped, no hardware is touched, no device node.
++ *
++ * Every register sequence is the working iOS 16 code's (0342-notefe-merge.patch, 0432-0434). The UART stays at 115200,
++ * the only rate it ran at there: the shared layer's Update_Baud_Rate is not let through (bt_baud=115200 saves its
++ * second try). The patch: /private/var/herolte/bt/BCM4359C0.hcd (the drop zone).
++ *
++ * Wi-Fi: the same chip, its own lines. This file owns GPJ1-7 (BT_REG_ON), GPI2-3 (BT_WAKE), GPE0-0..3 (UART1) and UART1.
++ * It never writes GPJ1-0 (CLKREQ), -2 (PERST) or -3 (WL_REG_ON). GPJ1 is one register for both: every write of it, here
++ * and in the Wi-Fi driver, must go through hakios_exynos_gpio_*, whose per-bank lock keeps one from undoing the other.
++ *
++ * Not yet run on a phone under iOS 27.
++ */
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) && !defined(ARM64_BOARD_CONFIG_STARLTE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/kauth.h>
++#include <libkern/libkern.h>
++#include <string.h>
++#include <mach/mach_types.h>
++#include <mach/thread_act.h>
++#include <mach/mach_time.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/kalloc.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include "hakios.bcm_bt.h"
++#include "hakios.exynos_gpio.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++
++void herolte_bt27_start(void);                  /* bsd/kern/bsd_init.c */
++
++#ifndef HB_HOST_TEST
++static inline uint32_t
++hb_rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++hb_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++}
++#endif
++
++#define HB_TOP_PA       0x10570000u     /* CMU_TOP (read only) */
++#define HB_PERIC1_PA    0x14c80000u     /* CMU_PERIC1 (read only) */
++#define HB_PINS_PA      0x14cc0000u     /* PERIC1's pins: GPE0 +0x00, GPJ1 +0x60 */
++#define HB_PINSI_PA     0x10e60000u     /* GPI2 +0x20 */
++#define HB_ALIVE_PA     0x10580000u     /* GPA2 +0x40 */
++#define HB_UART_PA      0x14c20000u     /* UART1 */
++
++#define HB_GPE0         (HB_PINS_PA + 0x00u)    /* 0..3: RXD TXD RTS CTS, function 2, pull-up */
++#define HB_GPJ1         (HB_PINS_PA + 0x60u)
++#define HB_GPI2         (HB_PINSI_PA + 0x20u)
++#define HB_PIN_REG_ON   7u                      /* GPJ1: BT_REG_ON */
++#define HB_PIN_WAKE     3u                      /* GPI2: BT_WAKE */
++#define HB_PIN_HOSTWAKE 3u                      /* GPA2: BT_HOST_WAKE, read only */
++
++#define HB_ULCON        0x00u
++#define HB_UCON         0x04u
++#define HB_UFCON        0x08u
++#define HB_UMCON        0x0cu
++#define HB_UERSTAT      0x14u
++#define HB_UFSTAT       0x18u
++#define HB_UMSTAT       0x1cu
++#define HB_UTXH         0x20u
++#define HB_URXH         0x24u
++#define HB_UBRDIV       0x28u
++#define HB_UFRACVAL     0x2cu
++#define HB_UINTP        0x30u
++#define HB_UINTM        0x38u
++#define HB_UCON_CPU     0x5u                    /* RX and TX by the CPU */
++#define HB_UCON_LOOP    (1u << 5)
++#define HB_RX_AVAIL     0x1ffu                  /* UFSTAT: count [7:0], full bit 8 */
++#define HB_RX_FULL      (1u << 8)
++#define HB_TX_FULL      (1u << 24)
++#define HB_UMCON_AFC    (1u << 4)
++#define HB_ERR_OVERRUN  0x1u                    /* UERSTAT */
++
++#define HB_BAUD         115200u
++#define HB_FW_PATH      "/private/var/herolte/bt/BCM4359C0.hcd"
++#define HB_FW_MAX       (256u * 1024u)          /* the iOS 16 kernel's limit */
++
++static vm_offset_t hb_top, hb_peric1, hb_pins, hb_pinsi, hb_alive, hb_uart;
++static uint8_t *hb_fw;
++static uint32_t hb_fw_len;
++static uint32_t hb_errors, hb_overruns, hb_rx_full;
++static bool hb_rate_said;
++static int hb_ver_rewrite;                      /* herobt_ver=1 */
++static bool hb_ver_live;                        /* ... and the chip is up */
++static struct h4_rx hb_ver_rx;
++
++/* ---- time ---------------------------------------------------------------------------------------------------------- */
++
++static void
++hb_sleep_ms(uint32_t ms)
++{
++	uint64_t deadline;
++
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline((event_t)&hb_uart, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static uint64_t
++hb_deadline_ms(uint32_t ms)
++{
++	uint64_t deadline;
++
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	return deadline;
++}
++
++static bool
++hb_passed(uint64_t deadline)
++{
++	return mach_absolute_time() > deadline;
++}
++
++/* ---- the UART ------------------------------------------------------------------------------------------------------ */
++
++/* what the receiver lost or damaged since the last look (reading UERSTAT clears it) */
++static void
++hb_count_errors(void)
++{
++	uint32_t e = hb_rd(hb_uart, HB_UERSTAT) & 0xfu;
++
++	if (e == 0) {
++		return;
++	}
++	hb_errors++;
++	if (e & HB_ERR_OVERRUN) {
++		if (hb_overruns++ < 4) {
++			printf("HEROLTE BT: the UART's receive buffer overflowed (%u so far): bytes lost\n", hb_overruns);
++		}
++	}
++}
++
++/*
++ * herobt_ver=1: one byte of the chip's stream, changed where it is part of Read Local Version's Command Complete
++ * (event 0e, length, packets, opcode 1001, status 0, HCI version, revision, LMP version, manufacturer, subversion).
++ */
++static uint8_t
++hb_version_byte(uint8_t b)
++{
++	bool in_event = hb_ver_rx.type == H4_EVENT;
++	uint32_t at = hb_ver_rx.have;
++	const uint8_t *e = hb_ver_rx.event;
++
++	(void)h4_rx_byte(&hb_ver_rx, b);
++	if (!in_event || at < 6 || e[0] != HCI_EV_COMMAND_COMPLETE || e[1] < 12 || e[3] != 0x01 || e[4] != 0x10 || e[5] != 0) {
++		return b;
++	}
++	switch (at) {
++	case 6: return 9;               /* HCI version */
++	case 9: return 9;               /* LMP version */
++	case 10: return 0x0f;           /* manufacturer: Broadcom */
++	case 11: return 0x00;
++	case 12: return 0x0e;           /* LMP subversion 420e */
++	case 13: return 0x42;
++	default: return b;
++	}
++}
++
++static int
++hb_getc(void)
++{
++	uint32_t st;
++	uint8_t b;
++
++	hb_count_errors();
++	st = hb_rd(hb_uart, HB_UFSTAT);
++	if ((st & HB_RX_AVAIL) == 0) {
++		return -1;
++	}
++	if (st & HB_RX_FULL) {
++		hb_rx_full++;
++	}
++	b = (uint8_t)hb_rd(hb_uart, HB_URXH);
++	if (hb_ver_live) {
++		b = hb_version_byte(b);
++	}
++	return b;
++}
++
++/* bytes out; while the FIFO is full (the chip holds CTS), until timeout_ms */
++static bool
++hb_put(const uint8_t *b, size_t n, uint32_t timeout_ms)
++{
++	uint64_t until = hb_deadline_ms(timeout_ms);
++
++	for (size_t i = 0; i < n; i++) {
++		while (hb_rd(hb_uart, HB_UFSTAT) & HB_TX_FULL) {
++			if (hb_passed(until)) {
++				printf("HEROLTE BT: sending stopped at byte %zu of %zu (CTS %s)\n", i, n,
++				    (hb_rd(hb_uart, HB_UMSTAT) & 1u) ? "asserted" : "not asserted");
++				return false;
++			}
++			delay(10);
++		}
++		hb_wr(hb_uart, HB_UTXH, b[i]);
++	}
++	return true;
++}
++
++static bool
++hb_write(const uint8_t *b, size_t n, uint32_t timeout_ms)
++{
++	/* Update_UART_Baud_Rate (fc18) is not let out: the UART only ran at 115200, so the chip must stay there */
++	if (n >= 3 && b[0] == H4_COMMAND && b[1] == (BCM_UPDATE_BAUD & 0xff) && b[2] == (BCM_UPDATE_BAUD >> 8)) {
++		if (!hb_rate_said) {
++			hb_rate_said = true;
++			printf("HEROLTE BT: only %u baud on this phone: the rate is not changed (bt_baud=%u skips this)\n",
++			    HB_BAUD, HB_BAUD);
++		}
++		return false;
++	}
++	return hb_put(b, n, timeout_ms);
++}
++
++static void
++hb_fifo_reset(void)
++{
++	hb_wr(hb_uart, HB_UFCON, 0x7);
++	delay(100);
++	hb_wr(hb_uart, HB_UFCON, 0x1);
++	h4_rx_reset(&hb_ver_rx);
++}
++
++static bool
++hb_set_baud(uint32_t baud)
++{
++	return baud == HB_BAUD;         /* set up once, by hb_uart_setup() */
++}
++
++static void
++hb_state(char *out, size_t cap)
++{
++	snprintf(out, cap, "UFSTAT %x UMSTAT %x overruns %u full %u", hb_rd(hb_uart, HB_UFSTAT), hb_rd(hb_uart, HB_UMSTAT),
++	    hb_overruns, hb_rx_full);
++}
++
++static uint32_t
++hb_error_count(void)
++{
++	return hb_errors;
++}
++
++/* UART1's input clock, worked out from CMU_TOP as iOS 16 did; 0: not one this can work out */
++static uint64_t
++hb_rate(void)
++{
++	uint32_t con0 = hb_rd(hb_top, 0x100), m = (con0 >> 16) & 0x3ff, pdiv = (con0 >> 8) & 0x3f, sdiv = con0 & 7;
++	uint64_t pll = pdiv ? 26000000ull * m / ((uint64_t)pdiv << sdiv) : 0;
++	uint64_t r = (hb_rd(hb_top, 0x200) >> 12) & 1 ? pll : 26000000ull;           /* TOP_MUX_BUS0_PLL */
++	uint32_t sel;
++
++	if ((hb_rd(hb_top, 0x220) >> 12) & 1) {                                       /* TOP_MUX_SCLK_BUS0_PLL: /2 */
++		r /= 2;
++	}
++	sel = (hb_rd(hb_top, 0x354) >> 12) & 3;                                       /* 0 BUS0, 1 BUS1, 2-3 OSC */
++	if (sel >= 2) {
++		r = 26000000ull;
++	} else if (sel == 1) {
++		r = 0;
++	}
++	return r / ((hb_rd(hb_top, 0x4b4) & 0xf) + 1);
++}
++
++/* both of UART1's clocks read as on: a gated block can stop the bus, so it is not touched otherwise */
++static bool
++hb_clocks_on(void)
++{
++	return ((hb_rd(hb_peric1, 0x800) >> 13) & 1) && (hb_rd(hb_peric1, 0x860) & 1);
++}
++
++/* pins, 115200 8N1 by polling, then 16 bytes through the UART's own loopback: no chip involved */
++static bool
++hb_uart_setup(void)
++{
++	uint64_t rate = hb_rate(), div;
++	uint8_t out[16], in[16];
++	uint64_t until;
++	unsigned n = 0;
++
++	if (!hb_clocks_on()) {
++		printf("HEROLTE BT: UART1's clocks are off (PERIC1 %#x, %#x): not touched\n", hb_rd(hb_peric1, 0x800),
++		    hb_rd(hb_peric1, 0x860));
++		return false;
++	}
++	if (rate < 1843200 || rate > 1000000000ull) {
++		printf("HEROLTE BT: UART1's clock rate %llu Hz is unusable\n", (unsigned long long)rate);
++		return false;
++	}
++	for (unsigned pin = 0; pin < 4; pin++) {
++		if (!hakios_exynos_gpio_pull(HB_GPE0, pin, 3) || !hakios_exynos_gpio_function(HB_GPE0, pin, 2)) {
++			printf("HEROLTE BT: the UART's pins could not be set\n");
++			return false;
++		}
++	}
++	hb_wr(hb_uart, HB_UINTM, 0xf);                  /* all interrupts masked: this polls */
++	hb_wr(hb_uart, HB_UINTP, 0xf);
++	hb_fifo_reset();
++	hb_wr(hb_uart, HB_ULCON, 0x3);                  /* 8N1 */
++	hb_wr(hb_uart, HB_UMCON, 0);
++	div = rate / HB_BAUD;
++	hb_wr(hb_uart, HB_UBRDIV, (uint32_t)(div / 16 - 1));
++	hb_wr(hb_uart, HB_UFRACVAL, (uint32_t)(div & 15));
++	hb_wr(hb_uart, HB_UCON, HB_UCON_CPU | HB_UCON_LOOP);
++	printf("HEROLTE BT: UART1 %u baud from %llu Hz: UBRDIV %u UFRACVAL %u\n", HB_BAUD, (unsigned long long)rate,
++	    (unsigned)(div / 16 - 1), (unsigned)(div & 15));
++	for (unsigned i = 0; i < 16; i++) {
++		out[i] = (uint8_t)(0xa5 ^ (i * 17));
++	}
++	if (hb_put(out, sizeof(out), 100)) {
++		until = hb_deadline_ms(50);
++		while (n < sizeof(in) && !hb_passed(until)) {
++			int c = hb_getc();
++
++			if (c >= 0) {
++				in[n++] = (uint8_t)c;
++			} else {
++				delay(20);
++			}
++		}
++	}
++	hb_wr(hb_uart, HB_UCON, HB_UCON_CPU);
++	hb_fifo_reset();
++	if (n != sizeof(in) || memcmp(in, out, sizeof(in)) != 0) {
++		printf("HEROLTE BT: UART1's loopback failed (%u of 16 back): the chip is not powered\n", n);
++		return false;
++	}
++	return true;
++}
++
++/* ---- the chip's lines ---------------------------------------------------------------------------------------------- */
++
++/* BT_REG_ON low, and nothing of Wi-Fi's: GPJ1-7 alone */
++static void
++hb_power_off(const char *why)
++{
++	hb_ver_live = false;
++	hb_wr(hb_uart, HB_UMCON, 0);
++	if (!hakios_exynos_gpio_out(HB_GPJ1, HB_PIN_REG_ON, false)) {
++		printf("HEROLTE BT: BT_REG_ON could not be set low\n");
++		return;
++	}
++	printf("HEROLTE BT: chip off (%s)\n", why);
++}
++
++/* as Samsung's bcm43xx.c: BT_WAKE high, BT_REG_ON low 10 ms, high, 100 ms, then RTS/CTS */
++static bool
++hb_power_on(void)
++{
++	uint64_t until;
++	unsigned junk = 0;
++
++	if (!hakios_exynos_gpio_out(HB_GPI2, HB_PIN_WAKE, true) || !hakios_exynos_gpio_out(HB_GPJ1, HB_PIN_REG_ON, false)) {
++		printf("HEROLTE BT: the chip's pins could not be set\n");
++		return false;
++	}
++	hb_sleep_ms(10);
++	if (!hakios_exynos_gpio_set(HB_GPJ1, HB_PIN_REG_ON, true)) {
++		printf("HEROLTE BT: BT_REG_ON could not be set high\n");
++		return false;
++	}
++	hb_sleep_ms(100);
++	hb_wr(hb_uart, HB_UMCON, HB_UMCON_AFC);
++	until = hb_deadline_ms(200);                    /* what it says by itself */
++	while (junk < 64 && !hb_passed(until)) {
++		if (hb_getc() >= 0) {
++			junk++;
++		} else {
++			hb_sleep_ms(1);
++		}
++	}
++	hb_fifo_reset();
++	printf("HEROLTE BT: chip powered (CTS %s, %u bytes unasked)\n",
++	    (hb_rd(hb_uart, HB_UMSTAT) & 1u) ? "asserted" : "not asserted", junk);
++	return true;
++}
++
++static bool
++hb_clear_to_send(void)
++{
++	return (hb_rd(hb_uart, HB_UMSTAT) & 1u) != 0;
++}
++
++/* ---- the patch and the address ------------------------------------------------------------------------------------- */
++
++/* the file into memory, its records checked, before any hardware is touched; false: said why, in one line */
++static bool
++hb_load_patch(void)
++{
++	vfs_context_t ctx = vfs_context_create(NULL);
++	struct bcm_hcd_info info;
++	vnode_t vp = NULLVP;
++	uint8_t *buf = NULL;
++	int resid = 0, error, r;
++	bool ok = false;
++
++	if (ctx == NULL) {
++		printf("HEROLTE BT: no context to read the patch with: Bluetooth stays off\n");
++		return false;
++	}
++	error = vnode_open(HB_FW_PATH, FREAD, 0, 0, &vp, ctx);
++	if (error != 0) {
++		printf("HEROLTE BT: no patch file %s (error %d): Bluetooth stays off\n", HB_FW_PATH, error);
++		goto out;
++	}
++	buf = kalloc_data(HB_FW_MAX + 1, Z_WAITOK);
++	if (buf == NULL) {
++		printf("HEROLTE BT: no memory for the patch: Bluetooth stays off\n");
++		goto close;
++	}
++	error = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)(HB_FW_MAX + 1), 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid,
++	    vfs_context_proc(ctx));
++	if (error != 0 || resid < 0 || resid > (int)HB_FW_MAX) {
++		printf("HEROLTE BT: %s is empty or unreadable (error %d): Bluetooth stays off\n", HB_FW_PATH, error);
++	} else if (resid == 0) {
++		printf("HEROLTE BT: %s is larger than %u bytes: Bluetooth stays off\n", HB_FW_PATH, HB_FW_MAX);
++	} else {
++		uint32_t len = HB_FW_MAX + 1 - (uint32_t)resid;
++
++		r = bcm_hcd_check(buf, len, &info);
++		if (r != BCM_HCD_OK) {
++			printf("HEROLTE BT: %s (%u bytes) is not a patch: %s: Bluetooth stays off\n", HB_FW_PATH, len,
++			    bcm_hcd_error(r));
++		} else {
++			hb_fw = buf;
++			hb_fw_len = len;
++			ok = true;
++		}
++	}
++	if (!ok) {
++		kfree_data(buf, HB_FW_MAX + 1);
++	}
++close:
++	vnode_close(vp, FREAD, ctx);
++out:
++	vfs_context_rele(ctx);
++	return ok;
++}
++
++static const uint8_t *
++hb_patch(char *name, size_t cap, uint64_t *size)
++{
++	if (hb_fw == NULL) {
++		return NULL;
++	}
++	snprintf(name, cap, "%s", HB_FW_PATH);
++	*size = hb_fw_len;
++	return hb_fw;
++}
++
++/* /chosen mac-address-bluetooth0, turned to HCI's order. No byte of it is ever printed. */
++static bool
++hb_address(uint8_t want[6], const char **from)
++{
++	DTEntry chosen;
++	const void *value = NULL;
++	const uint8_t *a;
++	unsigned int size = 0;
++	uint8_t any = 0;
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "mac-address-bluetooth0", &value, &size) != kSuccess || size != 6) {
++		printf("HEROLTE BT: no address in /chosen: the chip keeps its own\n");
++		return false;
++	}
++	a = value;
++	for (unsigned i = 0; i < 6; i++) {
++		want[i] = a[5 - i];
++		any |= a[i];
++	}
++	*from = "/chosen";
++	return any != 0;
++}
++
++/* ---- the start ----------------------------------------------------------------------------------------------------- */
++
++static const struct bcm_link_ops hb_ops = {
++	.log = printf, .getc = hb_getc, .write = hb_write, .fifo_reset = hb_fifo_reset, .set_baud = hb_set_baud,
++	.state = hb_state, .errors = hb_error_count, .sleep_ms = hb_sleep_ms, .deadline_ms = hb_deadline_ms,
++	.passed = hb_passed,
++};
++
++static struct hakios_bcm_bt_port hb_port = {
++	.whole_layer = true,
++	.link = { .ops = &hb_ops, .chip = "BCM4359", .say_no_address = true, .baud = HB_BAUD },
++	.power_on = hb_power_on, .power_off = hb_power_off, .clear_to_send = hb_clear_to_send, .patch = hb_patch,
++	.address = hb_address,
++};
++
++static bool
++hb_map(void)
++{
++	hb_top = ml_io_map(HB_TOP_PA, 0x1000);
++	hb_peric1 = ml_io_map(HB_PERIC1_PA, 0x3000);
++	hb_pins = ml_io_map(HB_PINS_PA, 0x1000);
++	hb_pinsi = ml_io_map(HB_PINSI_PA, 0x1000);
++	hb_alive = ml_io_map(HB_ALIVE_PA, 0x1000);
++	hb_uart = ml_io_map(HB_UART_PA, 0x1000);
++	return hb_top && hb_peric1 && hb_pins && hb_pinsi && hb_alive && hb_uart;
++}
++
++static void
++hb_look(void)
++{
++	printf("HEROLTE BT: clocks: TOP mux %#x div %#x enable %#x; PERIC1 %#x %#x %#x\n", hb_rd(hb_top, 0x354),
++	    hb_rd(hb_top, 0x4b4), hb_rd(hb_top, 0x960), hb_rd(hb_peric1, 0x224), hb_rd(hb_peric1, 0x800),
++	    hb_rd(hb_peric1, 0x860));
++	printf("HEROLTE BT: pins: gpe0 con %#x pud %#x; gpj1 con %#x dat %#x (REG_ON pin 7); gpi2 con %#x dat %#x (WAKE pin 3); "
++	    "HOST_WAKE %u\n", hb_rd(hb_pins, 0x00), hb_rd(hb_pins, 0x08), hb_rd(hb_pins, 0x60), hb_rd(hb_pins, 0x64),
++	    hb_rd(hb_pinsi, 0x20), hb_rd(hb_pinsi, 0x24), (hb_rd(hb_alive, 0x44) >> HB_PIN_HOSTWAKE) & 1u);
++}
++
++/* steps: 2 look, 5 ROM version, 6 patch, 7 keep */
++static void
++hb_run(uint32_t step)
++{
++	if (step >= HAKIOS_BCM_BT_PATCH && !hb_load_patch()) {
++		return;
++	}
++	if (!hb_map()) {
++		printf("HEROLTE BT: a block could not be mapped: off\n");
++		return;
++	}
++	hb_look();
++	if (step < HAKIOS_BCM_BT_VERSION || !hb_uart_setup() || !hb_power_on()) {
++		return;
++	}
++	if (hakios_bcm_bt_run(&hb_port, step)) {
++		hb_ver_live = hb_ver_rewrite != 0;
++		printf("HEROLTE BT: up at %u baud (%u receive errors, %u overruns)\n", HB_BAUD, hb_errors, hb_overruns);
++		return;
++	}
++	hb_power_off("not kept");
++	printf("HEROLTE BT: done (%u receive errors, %u overruns, %u bytes not a packet)\n", hb_errors, hb_overruns,
++	    hb_port.link.rx.dropped_bytes);
++}
++
++static void
++hb_thread(void *arg, __unused wait_result_t wr)
++{
++	hb_run((uint32_t)(uintptr_t)arg);
++	thread_terminate(current_thread());
++}
++
++/* from bsdinit_task(), after herolte_drop_apply(): the patch file is on the root by now, launchd is not started */
++void
++herolte_bt27_start(void)
++{
++	static bool started;
++	uint32_t arg = 0, step;
++	int ver = 0;
++	thread_t th;
++
++	if (started || !PE_parse_boot_argn("herobt", &arg, sizeof(arg)) || arg == 0) {
++		return;
++	}
++	started = true;
++	step = arg == 1 ? HAKIOS_BCM_BT_KEEP : arg;
++	if (step != 2 && (step < HAKIOS_BCM_BT_VERSION || step > HAKIOS_BCM_BT_KEEP)) {
++		printf("HEROLTE BT: herobt=%u means nothing (1, 2, 5, 6): off\n", arg);
++		return;
++	}
++	if (PE_parse_boot_argn("herobt_ver", &ver, sizeof(ver))) {
++		hb_ver_rewrite = ver;
++	}
++	printf("HEROLTE BT: herobt=%u\n", arg);
++	if (kernel_thread_start(hb_thread, (void *)(uintptr_t)step, &th) != KERN_SUCCESS) {
++		printf("HEROLTE BT: no thread\n");
++		return;
++	}
++	thread_deallocate(th);
++}
++#endif /* HEROLTE, not STARLTE */
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 5b97532..e5ee5ca 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -21,6 +21,7 @@
+ #include <mach/mach_time.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include "hakios.exynos_gpio.h"   /* GPJ1 is Wi-Fi's and Bluetooth's: written under its lock */
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void herolte_gpu_probe(void);
+@@ -3856,12 +3857,12 @@ hg_wifi_thread(__unused void *arg, __unused wait_result_t wr)
+ 	    hg_rd(pins, 0x68), hg_rd(pins, 0x6c), hg_rd(cmu, 0x200), hg_rd(cmu, 0x800), hg_rd(cmu, 0x214), hg_rd(top, 0x328), hg_rd(top, 0x488));
+ 	hw_step("pins, WLAN_EN");
+ 	/* gpj1: 0 CLKREQ (function 2, pulled up), 2 PERST (output, low), 3 WLAN_EN (output, no pull); all at Samsung's strength */
+-	hg_wr(pins, 0x64, hg_rd(pins, 0x64) & ~(1u << 2));
+-	hg_wr(pins, 0x60, (hg_rd(pins, 0x60) & ~0xff0fu) | 2u | (1u << 8) | (1u << 12));
+-	hg_wr(pins, 0x68, (hg_rd(pins, 0x68) & ~(3u | (3u << 6))) | 3u);
+-	hg_wr(pins, 0x6c, (hg_rd(pins, 0x6c) & ~(7u | (7u << 6) | (7u << 9))) | 3u | (3u << 6) | (3u << 9));
++	(void)hakios_exynos_gpio_field(0x14cc0060u, EXYNOS_GPIO_DAT, 1u << 2, 0);
++	(void)hakios_exynos_gpio_field(0x14cc0060u, EXYNOS_GPIO_CON, 0xff0fu, 2u | (1u << 8) | (1u << 12));
++	(void)hakios_exynos_gpio_field(0x14cc0060u, EXYNOS_GPIO_PUD, 3u | (3u << 6), 3u);
++	(void)hakios_exynos_gpio_field(0x14cc0060u, EXYNOS_GPIO_DRV, 7u | (7u << 6) | (7u << 9), 3u | (3u << 6) | (3u << 9));
+ 	hg_wr(cmu, 0x214, hg_rd(cmu, 0x214) | (1u << 12));
+-	hg_wr(pins, 0x64, hg_rd(pins, 0x64) | (1u << 3));
++	(void)hakios_exynos_gpio_field(0x14cc0060u, EXYNOS_GPIO_DAT, 1u << 3, 1u << 3);
+ 	hg_msleep(200);
+ 	hw_step("PHY, as Samsung's probe leaves it");
+ 	hg_wr(pmu, 0x71c, hg_rd(pmu, 0x71c) | 1u);
+@@ -3886,7 +3887,7 @@ hg_wifi_thread(__unused void *arg, __unused wait_result_t wr)
+ 		hg_wr(elbi, 0x1d0, 0);
+ 		delay(20);
+ 		hg_wr(elbi, 0x1d0, 1);
+-		hg_wr(pins, 0x64, hg_rd(pins, 0x64) | (1u << 2));       /* PERST high */
++		(void)hakios_exynos_gpio_field(0x14cc0060u, EXYNOS_GPIO_DAT, 1u << 2, 1u << 2);       /* PERST high */
+ 		hg_msleep(20);
+ 		hg_wr(elbi, 0xf4, hg_rd(elbi, 0xf4) | 0x11u);
+ 		hg_wr(elbi, 0x1b8, 2);
+@@ -3911,7 +3912,7 @@ hg_wifi_thread(__unused void *arg, __unused wait_result_t wr)
+ 			hw_history(elbi);
+ 		}
+ 		if (!up) {
+-			hg_wr(pins, 0x64, hg_rd(pins, 0x64) & ~(1u << 2));
++			(void)hakios_exynos_gpio_field(0x14cc0060u, EXYNOS_GPIO_DAT, 1u << 2, 0);
+ 			hg_wr(elbi, 0x2c, 0);
+ 			hw_phy_clocks(cmu, false);
+ 			hg_msleep(5);
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index d118bc5..eeb3cf6 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1272,6 +1272,9 @@
+ 	/* the front camera, herocam=1 (bsd/dev/herolte_cam27.c) */
+ 	extern void herolte_cam27_start(void);
+ 	herolte_cam27_start();
++	/* Bluetooth, boot-arg herobt= (bsd/dev/herolte_bt27.c) */
++	extern void herolte_bt27_start(void);
++	herolte_bt27_start();
+ #endif
+ 
+ 	load_init_program(p);
