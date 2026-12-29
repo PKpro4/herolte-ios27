@@ -7,7 +7,7 @@
  * are said, so that the place can be named. An uncaught Objective-C exception's name, reason and callers are said too.
  *
  * In SpringBoard, only when /private/var/herolte/tour is there (test packages): the phone shows itself around, for a test
- * nobody watches. One step a line, SECONDS after SpringBoard's start and what to do: unlock, open BUNDLE, cc, uncc,
+ * nobody watches. One step a line, SECONDS after SpringBoard's start and what to do: unlock, open BUNDLE, home, cc, uncc,
  * bright 0..100, buzz, sound N.
  */
 #include <CoreFoundation/CoreFoundation.h>
@@ -204,8 +204,25 @@ tour_step(void *context)
 			how = ((BOOL (*)(id, SEL, id))objc_msgSend)(w, sel_registerName("openApplicationWithBundleID:"), (id)name) ? "yes" : "NO";
 			CFRelease(name);
 		}
+	} else if (!strcmp(s->what, "home")) {
+		id a = shared("UIApplication", "sharedApplication");
+		how = "no home button";
+		if (answers(a, "_simulateHomeButtonPressWithCompletion:")) {
+			((void (*)(id, SEL, void (^)(void)))objc_msgSend)(a, sel_registerName("_simulateHomeButtonPressWithCompletion:"), ^{ });
+			how = "asked";
+		}
 	} else if (!strcmp(s->what, "cc") || !strcmp(s->what, "uncc")) {
-		id c = shared("SBControlCenterController", "sharedInstance");
+		/* iOS 27 has one for each display: the application's scene manager's active scene's */
+		id c = shared("UIApplication", "sharedApplication");
+		c = answers(c, "windowSceneManager") ? ((id (*)(id, SEL))objc_msgSend)(c, sel_registerName("windowSceneManager")) : nil;
+		const char *scenes[] = {"embeddedDisplayWindowScene", "activeDisplayWindowScene"};
+		for (int i = 0; i < 2; i++) {
+			if (answers(c, scenes[i])) {
+				c = ((id (*)(id, SEL))objc_msgSend)(c, sel_registerName(scenes[i]));
+				break;
+			}
+		}
+		c = answers(c, "controlCenterController") ? ((id (*)(id, SEL))objc_msgSend)(c, sel_registerName("controlCenterController")) : nil;
 		const char *sel = s->what[0] == 'c' ? "presentAnimated:" : "dismissAnimated:";
 		how = "no controller";
 		if (answers(c, sel)) {
