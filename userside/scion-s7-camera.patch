@@ -157,3 +157,16 @@
 +	    "front one" : "the front camera only");
  	return 0;
  }
+diff --git a/userland/src/camera_loops.c b/userland/src/camera_loops.c
+index ba4fa12..cb9f703 100644
+--- a/userland/src/camera_loops.c
++++ b/userland/src/camera_loops.c
+@@ -11,7 +11,7 @@
+ #define WHITE           959             /* 1023 less the black level of 64 */
+ 
+ const struct isp_loops isp_loops_usual = {
+-	.lines_least = 4, .gain_first = 16, .digital_most = 4, .red_least = 0.5f, .red_most = 4, .blue_least = 0.5f, .blue_most = 4,
++	.lines_least = 4, .gain_first = 16, .digital_most = 4, .red_least = 0.5f, .red_most = 16, .blue_least = 0.5f, .blue_most = 16, /* the S5K4E6: red and blue some 1/10 to 1/15 of green in a room */
+ 	.lux_first = 197, .near = 0, .patience = 0,
+ };
+ 

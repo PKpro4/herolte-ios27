@@ -8,11 +8,15 @@
  *
  * In SpringBoard, only when /private/var/herolte/tour is there (test packages): the phone shows itself around, for a test
  * nobody watches. One step a line, SECONDS after SpringBoard's start and what to do: unlock, open BUNDLE, home, cc, uncc,
- * bright 0..100, buzz, sound N.
+ * bright 0..100, buzz, sound N, noalert (the alert in front is put away, as its own time limit would).
  *
  * In SpringBoard, always: a main thread that stands still for 20 s is said, with its callers, and one that has not moved for
  * 120 s ends SpringBoard, which launchd starts again (twice a start of the phone at most): seen on 29 December 2026, a
- * start whose screen stayed as it was, with nothing running. /private/var/herolte/no-restart: only say it.
+ * start whose screen stayed as it was, with nothing running. /private/var/herolte/no-restart: only say it. With the first
+ * such report all threads of SpringBoard are said, and those of chronod (the widgets' server, where SpringBoard's start waited).
+ *
+ * In any other program, only when /private/var/herolte/sample says 1 (test packages): its busy threads, 6, 12 and 20 s after
+ * its start.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
@@ -20,6 +24,7 @@
 #include <execinfo.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -184,19 +189,19 @@ beat(void *context)
 	__atomic_store_n(&main_beat, uptime(), __ATOMIC_RELAXED);
 }
 
-/* The main thread's callers. Nothing is called while it is held: it may have a lock that we would wait for. */
+/* A thread's callers. Nothing is called while it is held: it may have a lock that we would wait for. */
 static int
-main_callers(void **at, int room)
+thread_callers(thread_act_t thread, void **at, int room)
 {
 	arm_thread_state64_t state;
 	mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
 	const uintptr_t address = 0xfffffffffull;       /* without a signature */
 	int n = 0;
 
-	if (thread_suspend(main_thread) != KERN_SUCCESS) {
+	if (thread_suspend(thread) != KERN_SUCCESS) {
 		return 0;
 	}
-	if (thread_get_state(main_thread, ARM_THREAD_STATE64, (thread_state_t)&state, &count) == KERN_SUCCESS) {
+	if (thread_get_state(thread, ARM_THREAD_STATE64, (thread_state_t)&state, &count) == KERN_SUCCESS) {
 		uintptr_t fp = (uintptr_t)arm_thread_state64_get_fp(state) & address;
 
 		at[n++] = (void *)((uintptr_t)arm_thread_state64_get_pc(state) & address);
@@ -216,8 +221,62 @@ main_callers(void **at, int room)
 			fp = frame[0] & address;
 		}
 	}
-	thread_resume(main_thread);
+	thread_resume(thread);
 	return n;
+}
+
+#define STACKS_WANTED   "org.herolte.guard.stacks"
+
+/* Every thread but this one: those that use at least `least' thousandths of a core, and their callers. */
+static void
+say_threads(const char *why, int least)
+{
+	thread_act_array_t list = NULL;
+	mach_msg_type_number_t count = 0;
+	const mach_port_t self = mach_thread_self();
+
+	if (task_threads(mach_task_self(), &list, &count) == KERN_SUCCESS) {
+		say("%s: %u threads", why, count);
+		for (mach_msg_type_number_t i = 0; i < count; i++) {
+			thread_basic_info_data_t info = { 0 };
+			mach_msg_type_number_t size = THREAD_BASIC_INFO_COUNT;
+			void *at[20];
+
+			if (list[i] != self && i < 48 &&
+			    thread_info(list[i], THREAD_BASIC_INFO, (thread_info_t)&info, &size) == KERN_SUCCESS && info.cpu_usage >= least) {
+				const int n = thread_callers(list[i], at, 20);
+				say(" thread %u, %d thousandths of a core:", i, info.cpu_usage);
+				say_callers(at, n);
+			}
+			mach_port_deallocate(mach_task_self(), list[i]);
+		}
+		vm_deallocate(mach_task_self(), (vm_address_t)list, count * sizeof(*list));
+	}
+	mach_port_deallocate(mach_task_self(), self);
+}
+
+static void
+stacks_when_asked(void)
+{
+	static int token;
+
+	notify_register_dispatch(STACKS_WANTED, &token, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(int t) {
+		(void)t;
+		say_threads("asked by SpringBoard's guard", 0);
+	});
+}
+
+static void *
+sample(void *context)
+{
+	(void)context;
+	sleep(6);
+	say_threads("6 s after the start", 50);
+	sleep(6);
+	say_threads("12 s after the start", 50);
+	sleep(8);
+	say_threads("20 s after the start", 50);
+	return NULL;
 }
 
 /* How often it was ended since the phone started; one more is written down. */
@@ -269,7 +328,7 @@ watch(void *context)
 			continue;
 		}
 		void *at[32];
-		const int n = main_callers(at, 32);
+		const int n = thread_callers(main_thread, at, 32);
 		if (n < 2) {
 			continue;
 		}
@@ -282,6 +341,10 @@ watch(void *context)
 		if (said == 0 || said == 8) {
 			say("the main thread stands still for %llu s, at:", still);
 			say_callers(at, n);
+			if (said == 0) {
+				say_threads("the others", 0);
+				notify_post(STACKS_WANTED);
+			}
 		}
 		said++;
 		if (still >= STILL_ENDED && !moved && access("/private/var/herolte/no-restart", F_OK) != 0) {
@@ -372,6 +435,17 @@ tour_step(void *context)
 			((void (*)(id, SEL, BOOL))objc_msgSend)(c, sel_registerName(sel), YES);
 			how = "asked";
 		}
+	} else if (!strcmp(s->what, "noalert")) {
+		id c = shared("SBAlertItemsController", "sharedInstance");
+		id item = answers(c, "visibleAlertItem") ? ((id (*)(id, SEL))objc_msgSend)(c, sel_registerName("visibleAlertItem")) : nil;
+		how = c == nil ? "no controller" : !answers(c, "visibleAlertItem") ? "no such question" : "none there";
+		if (item != nil) {
+			how = "not to be put away";
+			if (answers(c, "deactivateAlertItem:")) {
+				((void (*)(id, SEL, id))objc_msgSend)(c, sel_registerName("deactivateAlertItem:"), item);
+				how = "asked";
+			}
+		}
 	} else if (!strcmp(s->what, "bright")) {
 		void (*set)(float, int) = (void (*)(float, int))symbol("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices",
 		    "BKSDisplayBrightnessSet");
@@ -439,6 +513,22 @@ guard_init(void)
 			say("the tour begins");
 		}
 		return;
+	}
+	if (!strcmp(getprogname(), "chronod")) {
+		stacks_when_asked();
+	}
+	int wanted = open("/private/var/herolte/sample", O_RDONLY | O_CLOEXEC);
+	char yes = '0';
+	if (wanted >= 0) {
+		(void)read(wanted, &yes, 1);
+		close(wanted);
+	}
+	if (yes == '1') {
+		pthread_t thread;
+
+		if (pthread_create(&thread, NULL, sample, NULL) == 0) {
+			pthread_detach(thread);
+		}
 	}
 	Class url = objc_getClass("NSURL");
 
