@@ -20,14 +20,16 @@ $CC $DY -install_name /private/var/herolte/lib/t.dylib -framework CoreFoundation
 	-o "$OUT/lib/t.dylib" "$HERE/torch27.c"
 $CC $DY -install_name /private/var/herolte/lib/bt.dylib -framework CoreFoundation -lMobileGestalt \
 	-o "$OUT/lib/bt.dylib" "$HERE/bt27user.c"
+$CC $DY -install_name /private/var/herolte/lib/g.dylib -framework CoreFoundation -lobjc \
+	-o "$OUT/lib/g.dylib" "$HERE/guard27.c"
 $CC -framework CoreFoundation -o "$OUT/autorun-bt" "$HERE/bt_enable.c"
 cp "$SC"/tools/ios27/audio-bt/bluetool/N104AP.boot.script "$SC"/tools/ios27/audio-bt/bluetool/N104AP.init.script "$OUT/bluetool/"
 
-codesign -s - -f "$OUT/lib/t.dylib" "$OUT/lib/bt.dylib"
+codesign -s - -f "$OUT/lib/t.dylib" "$OUT/lib/g.dylib" "$OUT/lib/bt.dylib"
 codesign -s - -f -i com.herolte.autorun-bt "$OUT/autorun-bt"
-for f in "$OUT/lib/c.dylib" "$OUT/lib/t.dylib" "$OUT/lib/bt.dylib" "$OUT/autorun-bt"; do
+for f in "$OUT/lib/c.dylib" "$OUT/lib/t.dylib" "$OUT/lib/g.dylib" "$OUT/lib/bt.dylib" "$OUT/autorun-bt"; do
 	[ "$(lipo -archs "$f")" = arm64 ] || { echo "$f is not plain arm64: $(lipo -archs "$f")" >&2; exit 1; }
 	codesign -v "$f"
 done
-bash "$HERE/check-armv8.sh" "$OUT/lib/c.dylib" "$OUT/lib/t.dylib" "$OUT/lib/bt.dylib" "$OUT/autorun-bt"
+bash "$HERE/check-armv8.sh" "$OUT/lib/c.dylib" "$OUT/lib/t.dylib" "$OUT/lib/g.dylib" "$OUT/lib/bt.dylib" "$OUT/autorun-bt"
 (cd "$OUT" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs shasum -a 256 > SHA256SUMS && cat SHA256SUMS)

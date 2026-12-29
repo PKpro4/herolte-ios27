@@ -1,8 +1,6 @@
-diff --git a/tools/ios27/camera/build.sh b/tools/ios27/camera/build.sh
-index 6f56127..1f5b7ac 100644
 --- a/tools/ios27/camera/build.sh
 +++ b/tools/ios27/camera/build.sh
-@@ -13,8 +13,8 @@ OUT=${1:-$HERE/cam.dylib}
+@@ -13,8 +13,8 @@
  ARCH=${SCION_ARCH:-arm64}
  SDK=$(xcrun --sdk iphoneos --show-sdk-path)
  xcrun --sdk iphoneos clang -arch "$ARCH" -isysroot "$SDK" -miphoneos-version-min=16.0 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations \
@@ -13,11 +11,9 @@ index 6f56127..1f5b7ac 100644
  	-framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface -lobjc \
  	-o "$OUT" "$HERE/camera27.c" "$HERE/camera_trace.c" "$HERE/camera_oslog.c" "$HERE/camera_formats.c" "$HERE/camera_apptrace.c" "$HERE/camera_statetrace.c" "$HERE/camera_layout.c" "$HERE/camera_refuse.c" "$HERE/camera_flowtrace.c" "$HERE/camera_colour.c" "$HERE/camera_sbtrace.c" "$HERE/camera_tenbit.c" "$HERE/camera_outputs.c" "$HERE/camera_flownext.c" "$HERE/camera_previewtrace.c" "$HERE/camera_stills.c" "$HERE/camera_connecttrace.c" "$HERE/camera_metal.c" "$HERE/camera_pixeltrace.c" "$HERE/camera_stitchtrace.c" \
  	"$SRC/camera_device.c" "$SRC/camera_tuning.c" "$SRC/camera_sensor.c" "$SRC/camera_factory.c" "$SRC/camera_say.c" "$SRC/camera_isp.c" "$SRC/camera_loops.c" "$SRC/camera_fast.c" "$SRC/camera_clean.c"
-diff --git a/tools/ios27/camera/camera27.c b/tools/ios27/camera/camera27.c
-index f5eefd2..5eb7a8c 100644
 --- a/tools/ios27/camera/camera27.c
 +++ b/tools/ios27/camera/camera27.c
-@@ -115,7 +115,7 @@ vendor_with_function(id self, SEL selector, device_create_fn function)
+@@ -115,7 +115,7 @@
  	if (function == NULL) {
  		function = hakios_camera_device_create;
  		if (!said) {
@@ -26,7 +22,7 @@ index f5eefd2..5eb7a8c 100644
  			    "plug-in's, which this phone has none of");
  		}
  	}
-@@ -375,11 +375,11 @@ scion_camera_init(void)
+@@ -375,11 +375,11 @@
  		return;
  	}
  	if (access(CAMERA_NODE, F_OK) != 0) {
@@ -40,8 +36,19 @@ index f5eefd2..5eb7a8c 100644
  	if ((trace_level = scioncam_trace_level()) > 0) {
  		hakios_camera_trace = 1;
  		trace_start(name);
-diff --git a/tools/ios27/camera/camera_trace.h b/tools/ios27/camera/camera_trace.h
-index 790605a..72ca1ab 100644
+--- a/tools/ios27/camera/camera_metal.c
++++ b/tools/ios27/camera/camera_metal.c
+@@ -214,9 +214,7 @@
+ void
+ scioncam_metal_client(void)
+ {
+-	if (!scion_boot_arg_is("cam_metal", "1")) {
+-		return;
+-	}
++	/* the Galaxy S7: always. Its client list names every program, so cameracaptured has its device and meets the number */
+ 	say("metal: cam_metal=1: cameracaptured will be a client of the Metal plug-in (its preview pipeline needs a device)");
+ 	_dyld_register_func_for_add_image(metal_image_added);
+ }
 --- a/tools/ios27/camera/camera_trace.h
 +++ b/tools/ios27/camera/camera_trace.h
 @@ -3,7 +3,7 @@
@@ -53,11 +60,9 @@ index 790605a..72ca1ab 100644
  
  /* 0: off; N from cam_trace=N on the boot line, else from the file (1 when it holds no digit) */
  int scioncam_trace_level(void);
-diff --git a/userland/src/camera_device.c b/userland/src/camera_device.c
-index 2d7709c..0d0a72d 100644
 --- a/userland/src/camera_device.c
 +++ b/userland/src/camera_device.c
-@@ -825,8 +825,12 @@ torch_set(struct stream *s, CFTypeRef value)
+@@ -825,8 +825,12 @@
  	}
  	level = level < 0 ? 0 : level > 1 ? 1 : level;
  	thousandths = (uint32_t)(level * 1000 + 0.5f);
@@ -72,7 +77,7 @@ index 2d7709c..0d0a72d 100644
  	}
  	if (s->torch < 0 || write(s->torch, &thousandths, sizeof(thousandths)) != (ssize_t)sizeof(thousandths)) {
  		say("the flashlight at %u of 1000 NOT TAKEN (%s)", thousandths, s->torch < 0 ? "no /dev/hakios-torch" :
-@@ -836,6 +840,11 @@ torch_set(struct stream *s, CFTypeRef value)
+@@ -836,6 +840,11 @@
  		say("the flashlight at %u of 1000", thousandths);
  		s->torch_level = level;
  	}
@@ -84,7 +89,7 @@ index 2d7709c..0d0a72d 100644
  }
  
  /* ---- the frames ------------------------------------------------------------------------------------- */
-@@ -2230,6 +2239,26 @@ static const struct base_class device_base = {
+@@ -2230,6 +2239,26 @@
  static const struct device_class device_derived = { 3, NULL, device_request_streams, device_relinquish_streams, NULL };
  static const struct vtable device_vtable = { NULL, &device_base, &device_derived };
  
@@ -111,7 +116,7 @@ index 2d7709c..0d0a72d 100644
  /* The vendor's device create function (as H10ISPCaptureDeviceCreate is called). */
  OSStatus hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out);
  
-@@ -2239,7 +2268,7 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
+@@ -2239,7 +2268,7 @@
  	static bool found, usable;
  	CMBaseObjectRef device = NULL, stream[CAMERAS] = { NULL };
  	struct device *d;
@@ -120,7 +125,7 @@ index 2d7709c..0d0a72d 100644
  
  	(void)options;
  	if (!found) {
-@@ -2256,13 +2285,16 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
+@@ -2256,13 +2285,16 @@
  	 * cam_s9_rear=1); where the kernel has no rear camera it keeps giving the front one's, which this stream does not
  	 * show (worker(): another sensor's frames are skipped).
  	 */
@@ -141,7 +146,7 @@ index 2d7709c..0d0a72d 100644
  	/*
  	 * The telephoto, a third stream, only where the kernel offers it (Star2 with cam_s9_tele=1, and its probe at the
  	 * start not failed): elsewhere, or if it cannot be made, the device is the two streams it always was. A separate
-@@ -2305,8 +2337,7 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
+@@ -2305,8 +2337,7 @@
  	}
  	*out = device;
  	hakios_camera_trace_callers("device: made", NULL);
