@@ -1,0 +1,26 @@
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+index 22ecec0..e1b45e0 100755
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -924,7 +924,7 @@ map_file_retry:
+ 	case KERN_SUCCESS:
+ 		*retval = user_addr + (file_pos & user_mask);
+ 		error = 0;
+-#if defined(ARM64_BOARD_CONFIG_STARLTE)
++#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_HEROLTE)
+ 		if (flags & MAP_JIT) {
+ 			extern void dream_jit_here(void);       /* osfmk/arm64/sweet_a64e.c: from here on, not from the next switch */
+ 			dream_jit_here();
+diff --git a/osfmk/arm64/pcb.c b/osfmk/arm64/pcb.c
+index 361523f..e8c3bc9 100755
+--- a/osfmk/arm64/pcb.c
++++ b/osfmk/arm64/pcb.c
+@@ -451,7 +451,7 @@ machine_switch_pmap_and_extended_context(thread_t old, thread_t new)
+ 
+ 
+ 
+-#if defined(ARM64_BOARD_CONFIG_STARLTE)
++#if defined(ARM64_BOARD_CONFIG_STARLTE) || defined(ARM64_BOARD_CONFIG_HEROLTE)
+ 	{
+ 		extern void dream_jit_cpu(thread_t t);  /* sweet_a64e.c: a program that writes code has its cache maintenance completed */
+ 		dream_jit_cpu(new);
