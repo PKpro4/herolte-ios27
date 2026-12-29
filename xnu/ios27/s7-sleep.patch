@@ -1,0 +1,296 @@
+diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
+index e4de901..6e5feb2 100644
+--- a/bsd/dev/herolte_battery.c
++++ b/bsd/dev/herolte_battery.c
+@@ -355,6 +355,19 @@ herolte_fg_init(void)
+ 	return 0;
+ }
+ 
++/* the current now and as the gauge averages it (registers 0x0a, 0x0b), mA, minus: out of the battery */
++int
++herolte_fg_currents(int *now_ma, int *avg_ma)
++{
++	uint16_t now, avg;
++	if (!fg_i2c || !fg_word(FG_CURRENT, &now) || !fg_word(0x0b, &avg)) {
++		return -1;
++	}
++	*now_ma = (int)((int64_t)(int16_t)now * 15625 / 100000);
++	*avg_ma = (int)((int64_t)(int16_t)avg * 15625 / 100000);
++	return 0;
++}
++
+ int
+ herolte_fg_read(unsigned *percent, unsigned *mv, int *ma, unsigned *rem_mah, unsigned *full_mah)
+ {
+diff --git a/bsd/dev/herolte_extras.c b/bsd/dev/herolte_extras.c
+index eeb6139..eea9958 100644
+--- a/bsd/dev/herolte_extras.c
++++ b/bsd/dev/herolte_extras.c
+@@ -4,6 +4,8 @@
+  *   herotorch=1  /dev/hakios-torch, the rear LED as a torch (0353)
+  *   heropanel=1  the S6E3HA3 asleep while the display is off (0359)
+  * All three default to 0: a feature that is off maps and touches no hardware.
++ *   herosleep=N  screen off, a bit mask (default 9): 1 log the drain, 2 the panel asleep (as heropanel=1),
++ *                4 deeper CPU idle (not written, only says so), 8 Mongoose cores slow and out of use
+  *
+  * Self-contained: its own copy of the polled HSI2C9 access to the S2MPB02 (from herolte_gl.c, 0342). Nothing here needs
+  * herolte_gl.c. One lock serialises the S2MPB02's bus between the torch and the keys' supply.
+@@ -30,6 +32,8 @@
+ #include <mach/mach_time.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <mach/machine.h>
++#include <mach/processor_info.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);                          /* iokit/Kernel/arm/hid/SweetHID.cpp */
+@@ -40,6 +44,12 @@ extern volatile int herolte_soc_temp_c;         /* ... the hottest of the SoC's
+ 
+ void herolte_extras_start(void);                /* bsd/kern/bsd_init.c */
+ void herolte_extras_display(bool off);          /* iokit/Kernel/arm/SweetFramebuffer.cpp */
++extern volatile uint64_t herolte_screen_off_at; /* bsd/dev/herolte_gpu.c: what its power thread goes by */
++extern int herolte_fg_read(unsigned *percent, unsigned *mv, int *ma, unsigned *rem_mah, unsigned *full_mah);
++extern int herolte_fg_currents(int *now_ma, int *avg_ma);       /* bsd/dev/herolte_battery.c */
++extern processor_t cpu_to_processor(int cpu);
++extern kern_return_t processor_info(processor_t processor, processor_flavor_t flavor, host_t *host, processor_info_t info,
++    mach_msg_type_number_t *count);
+ 
+ #ifndef HX_HOST_TEST
+ static inline uint32_t
+@@ -63,6 +73,13 @@ hx_dsb(void)
+ 
+ static int hx_keys_on, hx_torch_on, hx_panel_on;       /* the boot arguments, read once by herolte_extras_start() */
+ 
++#define HZ_MEASURE      1u
++#define HZ_PANEL        2u
++#define HZ_IDLE         4u
++#define HZ_CLOCKS       8u
++static uint32_t hz_mode;                        /* herosleep */
++static volatile uint64_t hz_off_since;          /* mach time the display went off; 0 while it is on */
++
+ static void
+ hx_msleep(void *event, unsigned ms)
+ {
+@@ -706,7 +723,7 @@ torch_start(void)
+ /*
+  * As Samsung's s6e3ha3_wqhd_exit / _init: DISPLAY_OFF (DCS 0x28), SLEEP_IN (0x10), 120 ms; back: SLEEP_OUT (0x11),
+  * 120 ms, DISPLAY_ON (0x29), as DCS short writes through DSIM0. The rails stay on. Asleep 700 ms after "off" (after the
+- * fade), if still off; "on" waits (up to 500 ms) until the panel is awake.
++ * fade), if still off; "on" waits (up to 1 s) until the panel is awake. A wake that fails is tried again until it works.
+  */
+ #define HX_DSIM_PA      0x13900000u
+ static volatile int hp_want_off, hp_asleep, hp_busy;    /* hp_busy: between deciding to sleep and being asleep */
+@@ -743,12 +760,24 @@ hp_step(void)
+ 		__atomic_store_n(&hp_busy, 0, __ATOMIC_SEQ_CST);
+ 		thread_wakeup((event_t)&hp_asleep);
+ 	} else if (!__atomic_load_n(&hp_want_off, __ATOMIC_SEQ_CST) && hp_asleep) {
++		static unsigned failed;
+ 		bool a = hp_dcs(0x11);
+ 		delay_for_interval(120, NSEC_PER_MSEC);
+ 		bool b = hp_dcs(0x29);
+-		__atomic_store_n(&hp_asleep, 0, __ATOMIC_SEQ_CST);
+-		thread_wakeup((event_t)&hp_asleep);
+-		printf("HEROLTE PANEL: awake (sleep out %s, display on %s)\n", a ? "ok" : "FAILED", b ? "ok" : "FAILED");
++		if (a && b) {
++			__atomic_store_n(&hp_asleep, 0, __ATOMIC_SEQ_CST);
++			thread_wakeup((event_t)&hp_asleep);
++			printf("HEROLTE PANEL: awake (after %u failed tries)\n", failed);
++			failed = 0;
++		} else {
++			/* still counted as asleep, so that hp_thread comes back here until both commands have gone out */
++			if (failed < 5 || failed % 30 == 0) {
++				printf("HEROLTE PANEL: wake FAILED (sleep out %s, display on %s), try %u; trying again\n",
++				    a ? "ok" : "FAILED", b ? "ok" : "FAILED", failed + 1);
++			}
++			failed++;
++			delay_for_interval(failed < 5 ? 100 : 1000, NSEC_PER_MSEC);
++		}
+ 	}
+ }
+ 
+@@ -776,19 +805,133 @@ panel_start(void)
+ 	return true;
+ }
+ 
++/* ---- herosleep: what the screen's state drives besides the panel ---------------------------------------------------- */
++
++static void
++hz_screen(bool off)
++{
++	uint64_t since = __atomic_load_n(&hz_off_since, __ATOMIC_SEQ_CST);
++
++	if (off && since == 0) {
++		since = mach_absolute_time();
++	} else if (!off) {
++		since = 0;
++	}
++	__atomic_store_n(&hz_off_since, since, __ATOMIC_SEQ_CST);
++	if (hz_mode & HZ_CLOCKS) {
++		herolte_screen_off_at = since;
++	}
++}
++
++#define HZ_NCPU         8u
++
++/*
++ * Each core's time spent not idle, in 10 ms ticks. Only that: the kernel adds an idle stretch to its count when it ends,
++ * so the share is worked out against the clock instead.
++ */
++static void
++hz_cpu_ticks(uint32_t *t)
++{
++	for (unsigned i = 0; i < HZ_NCPU; i++) {
++		processor_cpu_load_info_data_t load;
++		mach_msg_type_number_t count = PROCESSOR_CPU_LOAD_INFO_COUNT;
++		host_t host;
++
++		t[i] = 0;
++		if (i <= (unsigned)ml_get_max_cpu_number() && processor_info(cpu_to_processor((int)i), PROCESSOR_CPU_LOAD_INFO,
++		    &host, (processor_info_t)&load, &count) == KERN_SUCCESS) {
++			t[i] = load.cpu_ticks[CPU_STATE_USER] + load.cpu_ticks[CPU_STATE_SYSTEM];
++		}
++	}
++}
++
++static unsigned
++hz_seconds(uint64_t from, uint64_t to)
++{
++	uint64_t ns = 0;
++
++	if (to > from) {
++		absolutetime_to_nanoseconds(to - from, &ns);
++	}
++	return (unsigned)(ns / NSEC_PER_SEC);
++}
++
++/* One line: what the gauge says, its mean over the samples since the last line, and each core's busy share since then. */
++static void
++hz_line(uint64_t off, uint64_t now, int64_t sum, unsigned samples, const uint32_t *was, unsigned span)
++{
++	unsigned percent = 0, mv = 0, rem = 0, full = 0, busy[HZ_NCPU];
++	int ma = 0, now_ma = 0, avg_ma = 0;
++	uint32_t t[HZ_NCPU];
++	bool fg = herolte_fg_read(&percent, &mv, &ma, &rem, &full) == 0 && herolte_fg_currents(&now_ma, &avg_ma) == 0;
++
++	hz_cpu_ticks(t);
++	for (unsigned i = 0; i < HZ_NCPU; i++) {
++		busy[i] = span ? (t[i] - was[i]) / span : 0;    /* 100 ticks a second: ticks / seconds is per cent */
++		busy[i] = busy[i] > 100 ? 100 : busy[i];
++	}
++	printf("HEROLTE SLEEP: screen %s %u s, herosleep=%u: %s%u %% %u mV, mA now %d avg %d, mean %lld (%u samples in %u s); "
++	    "busy %%: A53 %u %u %u %u, Mongoose %u %u %u %u\n", off ? "off" : "on", off ? hz_seconds(off, now) : 0, hz_mode,
++	    fg ? "" : "GAUGE NOT READ ", percent, mv, now_ma, avg_ma, samples ? (long long)(sum / (int64_t)samples) : 0LL,
++	    samples, span, busy[0], busy[1], busy[2], busy[3], busy[4], busy[5], busy[6], busy[7]);
++}
++
++/* A line 30 s after each screen-off and every 5 minutes; the current is sampled every 5 s. Reads only. */
++static void
++hz_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	static int chan;
++	static uint32_t was[HZ_NCPU];
++	uint64_t off = 0, last = mach_absolute_time();
++	bool first = false;                             /* the 30 s line of this screen-off is still to come */
++	int64_t sum = 0;
++	unsigned samples = 0;
++
++	hz_cpu_ticks(was);
++	for (unsigned tick = 1;; tick++) {
++		hx_msleep(&chan, 1000);
++		uint64_t now = mach_absolute_time(), since = __atomic_load_n(&hz_off_since, __ATOMIC_SEQ_CST);
++		if (since != off) {
++			/* off or on again: a new stretch, so that no line mixes the two */
++			off = since;
++			first = off != 0;
++			last = now;
++			sum = 0;
++			samples = 0;
++			hz_cpu_ticks(was);
++			continue;
++		}
++		int now_ma, avg_ma;
++		if (tick % 5 == 0 && herolte_fg_currents(&now_ma, &avg_ma) == 0) {
++			sum += now_ma;
++			samples++;
++		}
++		unsigned span = hz_seconds(last, now);
++		if (span >= 300 || (first && span >= 30)) {
++			hz_line(off, now, sum, samples, was, span);
++			first = false;
++			last = now;
++			sum = 0;
++			samples = 0;
++			hz_cpu_ticks(was);
++		}
++	}
++}
++
+ /*
+  * The display goes off or comes on (SweetFramebuffer.cpp, both ways in). May sleep; not called with a lock held.
+- * Nothing before herolte_extras_start(), or without heropanel=1.
++ * Nothing before herolte_extras_start(); the panel only with heropanel=1 or herosleep's bit 2.
+  */
+ void
+ herolte_extras_display(bool off)
+ {
++	hz_screen(off);
+ 	if (!__atomic_load_n(&hx_panel_on, __ATOMIC_ACQUIRE)) {
+ 		return;
+ 	}
+ 	__atomic_store_n(&hp_want_off, off ? 1 : 0, __ATOMIC_SEQ_CST);
+ 	thread_wakeup((event_t)&hp_want_off);
+-	for (unsigned ms = 0; !off && ms < 500; ms += 20) {
++	for (unsigned ms = 0; !off && ms < 1000; ms += 20) {
+ 		if (!__atomic_load_n(&hp_asleep, __ATOMIC_SEQ_CST) && !__atomic_load_n(&hp_busy, __ATOMIC_SEQ_CST)) {
+ 			break;
+ 		}
+@@ -803,15 +946,20 @@ herolte_extras_display(bool off)
+ /*
+  * kern.sweet_display, "0" or "1": how iOS 27's SpringBoard (m.dylib, Scion's sbwall.m) says the display is off or on; its
+  * request through the framebuffer's RequestPowerChange may never come. The S8+'s patch makes this only for STARLTE. Here
+- * it does nothing without heropanel=1. Writable by anyone, as there: SpringBoard is not root.
++ * the framebuffer is told only with the panel switch on (as before); otherwise the state is just noted for herosleep.
++ * Writable by anyone, as there: SpringBoard is not root.
+  */
+ static int
+ sweet_display_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+ {
+ 	int on = 1, error = req->newptr == USER_ADDR_NULL ? 0 : SYSCTL_IN(req, &on, sizeof(on));
+ 
+-	if (error == 0 && req->newptr != USER_ADDR_NULL && __atomic_load_n(&hx_panel_on, __ATOMIC_ACQUIRE)) {
+-		sweet_fb_display(on);
++	if (error == 0 && req->newptr != USER_ADDR_NULL) {
++		if (__atomic_load_n(&hx_panel_on, __ATOMIC_ACQUIRE)) {
++			sweet_fb_display(on);           /* comes back through herolte_extras_display() */
++		} else {
++			hz_screen(on == 0);
++		}
+ 	}
+ 	return error;
+ }
+@@ -840,14 +988,23 @@ herolte_extras_start(void)
+ 	started = true;
+ 	hx_keys_on = hx_arg("herokeys");
+ 	hx_torch_on = hx_arg("herotorch");
+-	printf("HEROLTE EXTRAS: herokeys=%d herotorch=%d heropanel=%d\n", hx_keys_on, hx_torch_on, hx_arg("heropanel"));
++	hz_mode = HZ_MEASURE | HZ_CLOCKS;
++	PE_parse_boot_argn("herosleep", &hz_mode, sizeof(hz_mode));
++	bool panel = hx_arg("heropanel") || (hz_mode & HZ_PANEL);
++	printf("HEROLTE EXTRAS: herokeys=%d herotorch=%d heropanel=%d herosleep=%u\n", hx_keys_on, hx_torch_on, panel, hz_mode);
++	if (hz_mode & HZ_IDLE) {
++		printf("HEROLTE SLEEP: deeper CPU idle is not written for this SoC: idle cores stay in WFI\n");
++	}
++	if ((hz_mode & HZ_MEASURE) && !hx_thread(hz_thread)) {
++		printf("HEROLTE SLEEP: no thread\n");
++	}
+ 	if (hx_torch_on) {
+ 		torch_start();
+ 	}
+ 	if (hx_keys_on && !hx_thread(tk_thread)) {
+ 		printf("HEROLTE TOUCHKEY: no thread\n");
+ 	}
+-	if (hx_arg("heropanel") && panel_start()) {
++	if (panel && panel_start()) {
+ 		__atomic_store_n(&hx_panel_on, 1, __ATOMIC_RELEASE);
+ 	}
+ }

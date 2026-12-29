@@ -3612,7 +3612,7 @@ index 9da542f..5a6cfeb 100644
  }
  
  static void
-@@ -1348,34 +2394,1727 @@ hg_jobs(vm_offset_t pmu, int mode)
+@@ -1348,34 +2394,1743 @@ hg_jobs(vm_offset_t pmu, int mode)
  	hg_cores_off();
  }
  
@@ -3706,6 +3706,17 @@ index 9da542f..5a6cfeb 100644
 +	return false;
 +}
 +
++/*
++ * MNGS_PLL's bits for M: P 3, S 0. But 1456 MHz is the bootloader's own oscillator (M 336, P 3, S 2: 2912 MHz over 4) with
++ * S 1, and its bit 5 (0), not a rate of which the oscillator has not been seen to lock.
++ */
++#define HC_M_1456       336u
++static uint32_t
++hc_pll_bits(uint32_t m)
++{
++	return (m << 16) | (3u << 8) | (m == HC_M_1456 ? 1u : 1u << 5);
++}
++
 +/* Voltage first (read back), then EMA, dividers, the switch, the PLL at the raised rate, back to it. */
 +static bool
 +hc_go_high(void)
@@ -3732,7 +3743,7 @@ index 9da542f..5a6cfeb 100644
 +		delay(20);
 +	}
 +	hc_to_switch();
-+	if (!hc_relock((hc.m << 16) | (3u << 8) | (1u << 5))) {
++	if (!hc_relock(hc_pll_bits(hc.m))) {
 +		printf("HEROLTE CPU: MNGS_PLL did not lock (%#x): the cores stay on the switch\n", hg_rd(hc.mngs, 0x100));
 +		hc.broken = true;
 +		return false;
@@ -3750,7 +3761,7 @@ index 9da542f..5a6cfeb 100644
 +	hc_to_switch();
 +	if (!hc_relock(hc.boot_pll)) {
 +		printf("HEROLTE CPU: MNGS_PLL did not lock at the boot rate (%#x)\n", hg_rd(hc.mngs, 0x100));
-+		if (hc_relock((hc.m << 16) | (3u << 8) | (1u << 5))) {
++		if (hc_relock(hc_pll_bits(hc.m))) {
 +			hc_from_switch();
 +		}
 +		hc.broken = true;
@@ -3862,14 +3873,16 @@ index 9da542f..5a6cfeb 100644
 +
 +/*
 + * (9197) The heat steps' rates: the raised one as hg_cpu_up chose it (herocpu_mhz), and 1976 MHz at 912.5 mV for "warm"
-+ * (ECT, hg_cpu_up's table). hc_go: 0 the raised rate, 1 the warm one, 2 the bootloader's. A step down between two raised
-+ * rates goes through the bootloader's numbers first, as hc_go_high only ever raises the voltage.
++ * (ECT, hg_cpu_up's table), 1456 MHz at the same voltage for "warmer": without it the phone went from 1976 to 728 MHz and
++ * back every few seconds for as long as it had work (hc_pll_bits). hc_go: 0 the raised rate, 1 the warm one, 2 the warmer
++ * one, 3 the bootloader's. A step between two raised rates goes through the bootloader's numbers first, as hc_go_high only
++ * ever raises the voltage.
 + */
 +struct hc_rate {
 +	uint32_t mhz, m;
 +	uint8_t volt, promise;
 +};
-+static struct hc_rate hc_full, hc_warm = { 1976, 228, 0x62, 5 };
++static struct hc_rate hc_full, hc_warm = { 1976, 228, 0x62, 5 }, hc_warmer = { 1456, HC_M_1456, 0x62, 5 };
 +
 +static bool
 +hc_go(int want, int *have)
@@ -3877,16 +3890,16 @@ index 9da542f..5a6cfeb 100644
 +	if (want == *have) {
 +		return true;
 +	}
-+	if (want == 2) {
++	if (want == 3) {
 +		bool ok = hc_go_low();
-+		*have = hc.high ? *have : 2;
++		*have = hc.high ? *have : 3;
 +		return ok;
 +	}
-+	const struct hc_rate *r = want == 1 && hc_full.mhz > hc_warm.mhz ? &hc_warm : &hc_full;
++	const struct hc_rate *r = want == 2 ? &hc_warmer : want == 1 && hc_full.mhz > hc_warm.mhz ? &hc_warm : &hc_full;
 +	if (hc.high && !hc_go_low()) {
 +		return false;
 +	}
-+	*have = 2;
++	*have = 3;
 +	hc.mhz = r->mhz;
 +	hc.m = r->m;
 +	hc.volt = r->volt;
@@ -3912,20 +3925,23 @@ index 9da542f..5a6cfeb 100644
 +	 * 85 C code at bit 9): TRIMINFO bits 8:0 the code at 25 C, from bit 9 the code at 85 C, CURRENT_TEMP bits 8:0;
 +	 * about one code per degree (this phone: 49/104, 43/99, 48/104, 45/101). 0331 took bits 7:0 and 15:8, 85 C at code
 +	 * ~205: a slope 2.9 times too flat. Its "57 C" was ~117 C (boot-18k36, the user burnt a finger on the phone) and
-+	 * its 80 C limit never came. Now in steps, by the hottest of the four, each left again 8 C under its mark:
++	 * its 80 C limit never came. Now in steps, by the hottest of the four:
 +	 *   herowarm=70     Mongoose to 1976 MHz (912.5 mV) when it runs faster
-+	 *   herohot=80      Mongoose to the bootloader's rate and voltage (728 MHz)
++	 *   herowarmer=76   Mongoose to 1456 MHz
++	 *   herohot=82      Mongoose to the bootloader's rate and voltage (728 MHz)
 +	 *   heroveryhot=90  the Mongoose cores out of the scheduler as well: only the A53s run
 +	 *   herocrit=105    power off (herolte_power_down: on a cable, the charging screen), after three readings in a row
 +	 * herotmu=0: no TMU read at all, and none of it.
 +	 */
-+	uint32_t warm = 70, hot = 80, veryhot = 90, crit = 105, tmu_on = 1;
++	uint32_t warm = 70, warmer = 76, hot = 82, veryhot = 90, crit = 105, tmu_on = 1;
 +	PE_parse_boot_argn("herowarm", &warm, sizeof(warm));
++	PE_parse_boot_argn("herowarmer", &warmer, sizeof(warmer));
 +	PE_parse_boot_argn("herohot", &hot, sizeof(hot));
 +	PE_parse_boot_argn("heroveryhot", &veryhot, sizeof(veryhot));
 +	PE_parse_boot_argn("herocrit", &crit, sizeof(crit));
 +	PE_parse_boot_argn("herotmu", &tmu_on, sizeof(tmu_on));
-+	const int marks[3] = { (int)warm, (int)hot, (int)veryhot };
++	const int marks[4] = { (int)warm, (int)warmer, (int)hot, (int)veryhot };
++	static const int back[4] = { 8, 5, 6, 8 };      /* each left again so far under its mark */
 +	for (unsigned i = 0; i < 300 && !hc.saved; i++) {
 +		hg_msleep(1000);
 +	}
@@ -3959,8 +3975,8 @@ index 9da542f..5a6cfeb 100644
 +		hc_full.volt = hc.volt;
 +		hc_full.promise = hc.promise;
 +	}
-+	printf("HEROLTE POWER: heat steps: %u MHz at %u C, %u MHz at %u C, A53s only at %u C, power off at %u C; screen off %u MHz\n",
-+	    hc_full.mhz > hc_warm.mhz ? hc_warm.mhz : hc_full.mhz, warm, hp_boot_mhz(), hot, veryhot, crit, hp_boot_mhz());
++	printf("HEROLTE POWER: heat steps: %u MHz at %u C, %u MHz at %u C, %u MHz at %u C, A53s only at %u C, power off at %u C; screen off %u MHz\n",
++	    hc_full.mhz > hc_warm.mhz ? hc_warm.mhz : hc_full.mhz, warm, hc_warmer.mhz, warmer, hp_boot_mhz(), hot, veryhot, crit, hp_boot_mhz());
 +	hp_pmu = ml_io_map(0x105c0000u, 0x4000);  /* (9195) for herolte_power_down() */
 +	/*
 +	 * (9192, iOS 18) With the screen off the Mongoose cores are also taken out of the scheduler's recommended set, as
@@ -4003,20 +4019,20 @@ index 9da542f..5a6cfeb 100644
 +				    top, c[0], c[1], c[2], c[3], crit);
 +				herolte_power_down(0);
 +			}
-+			while (level < 3 && top >= marks[level]) {
++			while (level < 4 && top >= marks[level]) {
 +				level++;
 +			}
-+			while (level > 0 && top < marks[level - 1] - 8) {
++			while (level > 0 && top < marks[level - 1] - back[level - 1]) {
 +				level--;
 +			}
 +		}
-+		int want = screen_off || level >= 2 ? 2 : level;
++		int want = screen_off || level >= 3 ? 3 : level;
 +		if (rates && !hc.broken && want != rate) {
 +			bool ok = hc_go(want, &rate);
 +			printf("HEROLTE POWER: Mongoose %s %u MHz (screen %s, heat step %d, SoC %d C)\n", ok ? "to" : "NOT to",
-+			    rate == 2 ? hp_boot_mhz() : hc.mhz, screen_off ? "off" : "on", level, top);
++			    rate == 3 ? hp_boot_mhz() : hc.mhz, screen_off ? "off" : "on", level, top);
 +		}
-+		bool want_park = (park && screen_off) || level >= 3;
++		bool want_park = (park && screen_off) || level >= 4;
 +		if (want_park != parked) {
 +			parked = want_park;
 +			sched_perfcontrol_update_recommended_cores(parked ? 0x0fu : 0xffu);
@@ -4030,7 +4046,7 @@ index 9da542f..5a6cfeb 100644
 +			int b = herolte_fg_temp_dc;
 +			printf("HEROLTE POWER: SoC %d C (big %d, little %d, GPU %d, ISP %d; most %d), heat step %d, battery reg %d.%u C, Mongoose %u MHz, screen %s\n",
 +			    top, c[0], c[1], c[2], c[3], seen_max, level, b / 10, (unsigned)(b < 0 ? -b : b) % 10,
-+			    rate == 2 || !hc.high ? hp_boot_mhz() : hc.mhz, off ? "off" : "on");
++			    rate == 3 || !hc.high ? hp_boot_mhz() : hc.mhz, off ? "off" : "on");
 +			seen_max = -1000;
 +		}
 +	}
