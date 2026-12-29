@@ -15,6 +15,8 @@
  * start whose screen stayed as it was, with nothing running. /private/var/herolte/no-restart: only say it. With the first
  * such report all threads of SpringBoard are said, and those of chronod (the widgets' server, where SpringBoard's start waited).
  *
+ * In SpringBoard, always too: the Power key turns the display off and on (display27.c).
+ *
  * In audiomxd: whether the sound plug-in was taken, and if not, why.
  *
  * In any other program, only when /private/var/herolte/sample says 1 (test packages): its busy threads, 6 and 12 s after
@@ -47,8 +49,10 @@
 typedef void (*uncaught_fn)(id);
 extern uncaught_fn objc_setUncaughtExceptionHandler(uncaught_fn fn);
 extern const char *getprogname(void);
+extern void display27_start(void);      /* display27.c */
+void say(const char *format, ...) __attribute__((visibility("hidden")));       /* (display27.c logs with it too) */
 
-static void
+void
 say(const char *format, ...)
 {
 	char line[400];
@@ -776,6 +780,7 @@ guard_init(void)
 		o_uncaught = objc_setUncaughtExceptionHandler(uncaught);
 		main_thread = mach_thread_self();       /* (dyld runs this on the main thread) */
 		main_beat = uptime();
+		display27_start();                      /* the Power key and the display */
 		if (pthread_create(&thread, NULL, watch, NULL) == 0) {
 			pthread_detach(thread);
 		}

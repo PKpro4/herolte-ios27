@@ -21,7 +21,7 @@ $CC $DY -install_name /private/var/herolte/lib/t.dylib -framework CoreFoundation
 $CC $DY -install_name /private/var/herolte/lib/bt.dylib -framework CoreFoundation -lMobileGestalt \
 	-o "$OUT/lib/bt.dylib" "$HERE/bt27user.c"
 $CC $DY -install_name /private/var/herolte/lib/g.dylib -framework CoreFoundation -lobjc \
-	-o "$OUT/lib/g.dylib" "$HERE/guard27.c"
+	-o "$OUT/lib/g.dylib" "$HERE/guard27.c" "$HERE/display27.c"
 $CC -framework CoreFoundation -o "$OUT/autorun-bt" "$HERE/bt_enable.c"
 # Scion's sound plug-in (speaker, vibration, volume): made for ARMv8.0, then labelled arm64e, or iOS 27's audio server passes it over
 D="$OUT/audio/HakiosAudio.driver"; mkdir -p "$D"
