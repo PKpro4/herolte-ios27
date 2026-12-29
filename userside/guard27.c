@@ -8,7 +8,7 @@
  *
  * In SpringBoard, only when /private/var/herolte/tour is there (test packages): the phone shows itself around, for a test
  * nobody watches. One step a line, SECONDS after SpringBoard's start and what to do: unlock, open BUNDLE, home, cc, uncc,
- * bright 0..100, buzz, sound N, noalert (the alert in front is put away, as its own time limit would).
+ * bright 0..100, buzz, sound N, stacks (the programs that listen say their threads), noalert (the alert in front is put away, as its own time limit would).
  *
  * In SpringBoard, always: a main thread that stands still for 20 s is said, with its callers, and one that has not moved for
  * 120 s ends SpringBoard, which launchd starts again (twice a start of the phone at most): seen on 29 December 2026, a
@@ -256,13 +256,13 @@ say_threads(const char *why, int least)
 }
 
 static void
-stacks_when_asked(void)
+stacks_when_asked(int least)
 {
 	static int token;
 
 	notify_register_dispatch(STACKS_WANTED, &token, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(int t) {
 		(void)t;
-		say_threads("asked by SpringBoard's guard", 0);
+		say_threads("asked by SpringBoard's guard", least);
 	});
 }
 
@@ -435,6 +435,8 @@ tour_step(void *context)
 			((void (*)(id, SEL, BOOL))objc_msgSend)(c, sel_registerName(sel), YES);
 			how = "asked";
 		}
+	} else if (!strcmp(s->what, "stacks")) {
+		(void)notify_post(STACKS_WANTED);
 	} else if (!strcmp(s->what, "noalert")) {
 		id c = shared("SBAlertItemsController", "sharedInstance");
 		id item = answers(c, "visibleAlertItem") ? ((id (*)(id, SEL))objc_msgSend)(c, sel_registerName("visibleAlertItem")) : nil;
@@ -515,13 +517,17 @@ guard_init(void)
 		return;
 	}
 	if (!strcmp(getprogname(), "chronod")) {
-		stacks_when_asked();
+		stacks_when_asked(0);
 	}
 	int wanted = open("/private/var/herolte/sample", O_RDONLY | O_CLOEXEC);
 	char yes = '0';
 	if (wanted >= 0) {
 		(void)read(wanted, &yes, 1);
 		close(wanted);
+	}
+	if (yes == '1' && !strcmp(getprogname(), "cameracaptured")) {
+		stacks_when_asked(50);          /* the tour's step "stacks", while the camera is open */
+		return;
 	}
 	if (yes == '1') {
 		pthread_t thread;

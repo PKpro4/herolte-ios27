@@ -170,3 +170,16 @@ index ba4fa12..cb9f703 100644
  	.lux_first = 197, .near = 0, .patience = 0,
  };
  
+diff --git a/userland/src/camera_tuning.c b/userland/src/camera_tuning.c
+index 3fab0ab..15cd79c 100644
+--- a/userland/src/camera_tuning.c
++++ b/userland/src/camera_tuning.c
+@@ -207,7 +207,7 @@ void
+ camera_load_tuning(struct isp *isp, const struct hakios_camera_frame *f)
+ {
+ 	/* cam_fast=0: camera_isp.c's pictures on every phone; 1: camera_fast.c's from a sensor that says its number; 2: from any */
+-	const long fast = scion_boot_arg_number("cam_fast", 1);
++	const long fast = scion_boot_arg_number("cam_fast", 2);       /* (the S7: from any) */
+ 
+ 	isp->fast = fast == 2 || (fast == 1 && f->reserved[CAMERA_MODEL] != 0) ? isp_fast_nv12 : NULL;
+ 	if (f->reserved[CAMERA_MODEL] != 0) {
