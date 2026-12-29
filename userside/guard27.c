@@ -8,7 +8,7 @@
  *
  * In SpringBoard, only when /private/var/herolte/tour is there (test packages): the phone shows itself around, for a test
  * nobody watches. One step a line, SECONDS after SpringBoard's start and what to do: unlock, open BUNDLE, home, cc, uncc,
- * bright 0..100, power, louder, quieter, buzz, sound N, stacks (the programs that listen say their threads), noalert (the alert in front is put away, as its own time limit would).
+ * bright 0..100, url PAGE (prefs:root=Bluetooth), power, louder, quieter, buzz, sound N, stacks (the programs that listen say their threads), noalert (the alert in front is put away, as its own time limit would).
  *
  * In SpringBoard, always: a main thread that stands still for 20 s is said, with its callers, and one that has not moved for
  * 120 s ends SpringBoard, which launchd starts again (twice a start of the phone at most): seen on 29 December 2026, a
@@ -575,6 +575,21 @@ tour_step(void *context)
 				((void (*)(id, SEL, id))objc_msgSend)(c, sel_registerName("deactivateAlertItem:"), item);
 				how = "asked";
 			}
+		}
+	} else if (!strcmp(s->what, "url")) {
+		/* a page of Settings, prefs:root=Bluetooth */
+		id w = shared("LSApplicationWorkspace", "defaultWorkspace");
+		CFStringRef text = CFStringCreateWithCString(NULL, s->arg, kCFStringEncodingUTF8);
+		CFURLRef url = text != NULL ? CFURLCreateWithString(NULL, text, NULL) : NULL;
+		how = "no openSensitiveURL";
+		if (url != NULL && answers(w, "openSensitiveURL:withOptions:")) {
+			how = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(w, sel_registerName("openSensitiveURL:withOptions:"), (id)url, nil) ? "yes" : "NO";
+		}
+		if (url != NULL) {
+			CFRelease(url);
+		}
+		if (text != NULL) {
+			CFRelease(text);
 		}
 	} else if (!strcmp(s->what, "power")) {
 		id a = shared("UIApplication", "sharedApplication");
