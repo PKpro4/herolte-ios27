@@ -2302,10 +2302,10 @@ index 9da542f..5a6cfeb 100644
  static uint32_t hg_affinity = 1;
 +/*
 + * Boot-arg herogpu_flush: the GPU cache's cleaning around clients' jobs, which are some 1600 a second in an animation.
-+ * 0: before and after every job, as Linux's panfrost. 1: only after, as a job begun finds it clean already.
-+ * 2 (default): and not after vertex jobs either, whose results the fragment job reads through the same cache.
++ * 0: before and after every job, as Linux's panfrost. 1 (default): only after, as a job begun finds it clean already.
++ * 2: and not after vertex jobs. WRONG on the T880: whole draws missing or misplaced (29 December 2026, tests t11 to t15).
 + */
-+static uint32_t hg_flush_mode = 2; static bool hg_run_more;   /* the same pass's fragment chain follows: it cleans */
++static uint32_t hg_flush_mode = 1; static bool hg_run_more;   /* the same pass's fragment chain follows: it cleans */
  /* GPU VA of the job chain hg_run() starts, and of its header (for the log). */
  static uint64_t hg_job_va = HG_TEST_VA;
  static vm_offset_t hg_job_cpu;
