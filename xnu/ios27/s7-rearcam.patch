@@ -1,0 +1,1408 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 8a535ee..b9946f0 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -189,6 +189,7 @@ bsd/dev/herolte_extras.c	optional scion_generic_arm64
+ bsd/dev/herolte_cam27.c	optional scion_generic_arm64
+ bsd/dev/herolte_bright27.c	optional scion_generic_arm64
+ bsd/dev/herolte_bt27.c	optional scion_generic_arm64
++bsd/dev/herolte_rearcam27.c	optional scion_generic_arm64
+ bsd/dev/a5xelte_keys.c	optional scion_generic_arm64
+ bsd/dev/a5xelte_touch.c	optional scion_generic_arm64
+ bsd/dev/sweet_sample.c	optional scion_generic_arm64
+diff --git a/bsd/dev/herolte_rearcam27.c b/bsd/dev/herolte_rearcam27.c
+new file mode 100755
+index 0000000..4c52bae
+--- /dev/null
++++ b/bsd/dev/herolte_rearcam27.c
+@@ -0,0 +1,1376 @@
++/*
++ * The Galaxy S7's (HEROLTE, Exynos 8890) rear camera on iOS 27: an experiment driver, run by a command file. It powers the
++ * module (73C3 Companion and Sony IMX260 behind ISP I2C0), loads the Companion's firmware, writes registers, sets up CSIS0
++ * with its DMA and looks at what arrives. The steps are those of the S7's iOS 16 kernel (patches 0346, 0349-0352, 0355).
++ *
++ *   herorear=N   N > 0: N seconds after start, carry out /private/var/herolte/cam/rear.seq (the commands below)
++ *
++ * Default 0: nothing is mapped, touched or made.
++ *
++ *   power | scan | fw | tab
++ *   w ADDR REG VAL | b ADDR REG VAL | r ADDR REG [COUNT] | r8 ADDR REG [COUNT] | wait ADDR REG MASK VALUE MS | ms N
++ *   rx SETTLE [LANES] [DT] [W] [H] | stat | rxoff | look | save | poweroff | end
++ *
++ * Shared with the front camera (herolte_cam27.c): LDO7, BUCK1 and the buck-boost of the S2MPB02; the registers of pin
++ * banks GPC1, GPC2 and GPK0 (other pins of them). Only this driver's fields of those are changed and put back. While the
++ * front camera runs: no power-up, no I2C, and the shared supplies are left alone. The front's CSIS2, CMU_CAM1, MCLK2 and
++ * frame memory are never touched.
++ *
++ * DMA: its own part of Samsung's camera carveout (0xd0800000-0xdec00000, never given to XNU; the front's ring is the
++ * first 10 MiB of it), checked against the device tree and mapped when `rx` first runs. The CSIS writes 16 bits a pixel.
++ */
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) && !defined(ARM64_BOARD_CONFIG_STARLTE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/types.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/proc.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/kauth.h>
++#include <string.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <mach/thread_act.h>
++#include <mach/mach_time.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_offset_t hakios_physmap_cached(uint64_t pa, uint64_t bytes);  /* drivers/core/hakios.physmap.cpp */
++extern void flush_dcache(vm_offset_t addr, unsigned count, int phys);
++extern bool herolte_extras_pmic_read(uint8_t reg, uint8_t *v);         /* bsd/dev/herolte_extras.c: the S2MPB02 */
++extern bool herolte_extras_pmic_write(uint8_t reg, uint8_t v);
++extern bool cam_ring_wanted(void);      /* the camera core's: a program is reading the front camera */
++
++void herolte_rearcam27_start(void);     /* bsd/kern/bsd_init.c */
++
++#ifndef HR_HOST_TEST
++static inline uint32_t
++hr_rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++hr_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++}
++#endif
++
++#define HR_DIR          "/private/var/herolte/cam/"
++#define HR_SEQ          HR_DIR "rear.seq"
++#define HR_FW           HR_DIR "c73c3.bin"
++#define HR_TAB          HR_DIR "imx260.tab"
++#define HR_RAW          HR_DIR "rear.raw"
++#define HR_SEQ_MAX      (32u * 1024u)
++#define HR_FW_MAX       (512u * 1024u)
++#define HR_TAB_MAX      (64u * 1024u)
++#define HR_CHUNK        (64u * 1024u)
++
++#define HR_COMP         0x3du           /* 73C3 */
++#define HR_IMX          0x1au           /* IMX260 */
++
++#define HR_BUF          0xd2000000u
++#define HR_BUF_LEN      0x01800000u     /* 24 MiB: 4032 x 3024 at 16 bits */
++#define HR_W_MAX        8064u
++#define HR_H_MAX        6048u
++#define HR_FILL         0xa5u
++
++#define HR_TOP_PA       0x10570000u     /* CMU_TOP: sensor clocks 0 (0xb00) and 1 (0xb10); 2 is the front's */
++#define HR_PINS_PA      0x136d0000u     /* GPC1 +0x120, GPC2 +0x140, GPK0 +0x180 */
++#define HR_CSIS_PA      0x14000000u     /* CSIS0 */
++#define HR_PHY_PA       0x144f1000u     /* +0x40 its D-PHY */
++#define HR_PMU_PA       0x105c0000u     /* +0x70c the PHY's isolation, +0x4024 CAM0's power status (read only) */
++#define HR_MMU_PA       0x140e0000u     /* the SysMMU before CSIS0's DMA: off, physical addresses */
++#define HR_CAM0_PA      0x144d0000u     /* CMU_CAM0 */
++#define HR_GPC1         0x120u          /* 0 sensor reset, 2 Companion reset (1 is the front's) */
++#define HR_GPC2         0x140u          /* 0 SDA, 1 SCL (2, 3 are the front's) */
++#define HR_GPK0         0x180u          /* 0, 1 MCLK (2 is the front's) */
++#define HR_SDA          0u
++#define HR_SCL          1u
++
++/* S2MPB02: LnCTRL = 0x1d + n, bit 7 on */
++#define HR_B1CTRL1      0x0bu
++#define HR_B1CTRL2      0x0cu
++#define HR_B2CTRL1      0x0du
++#define HR_B2CTRL2      0x0eu
++#define HR_BB1CTRL1     0x0fu
++#define HR_BB1CTRL2     0x10u
++#define HR_LDO1         0x1eu
++#define HR_LDO7         0x24u           /* VDDIO_CAM: the front's too */
++#define HR_FRONT_LDO13  0x2au           /* the front's VDDA: read only */
++
++/* Samsung's order; codes as 0346 and 0352 checked them against the stock DTB */
++static const struct { uint8_t reg, code; uint8_t wait_ms; } hr_rails[] = {
++	{ 0x21, 0x24, 0 },      /* LDO4  VDDD_RET_1.0V_COMP */
++	{ 0x29, 0x58, 2 },      /* LDO12 VDDAF_2.8V_CAM */
++	{ 0x28, 0x18, 0 },      /* LDO11 VDDA_2.9V_CAM, 1.2 V first */
++	{ 0x28, 0x5b, 0 },      /* LDO11 2.875 V */
++	{ 0x27, 0x33, 0 },      /* LDO10 VDDA_1.8V_CAM 1.875 V */
++	{ 0x20, 0x24, 0 },      /* LDO3  VDDD_1.2V_CAM */
++	{ 0x24, 0x30, 0 },      /* LDO7  VDDIO_1.8V_CAM */
++	{ 0x26, 0x30, 0 },      /* LDO9  VDDA_1.8V_COMP */
++	{ 0x25, 0x30, 1 },      /* LDO8  VDDIO_1.8V_COMP */
++	{ 0x1f, 0x20, 1 },      /* LDO2  VDDD_CORE_1.0V_COMP */
++};
++#define HR_NRAILS       (sizeof(hr_rails) / sizeof(hr_rails[0]))
++#define HR_LDO1_CODE    0x1cu           /* 0.95 V */
++#define HR_B2_CODE      0x40u           /* BUCK2 0.8 V */
++
++/* the registers of CSIS0 that rx writes */
++static const uint16_t hr_csis_regs[] = {
++	0x1000, 0x1100, 0x1200, 0x1300, 0x24, 0x4, 0x40, 0x44, 0x1004,
++	0x1010, 0x1014, 0x1018, 0x101c, 0x1020, 0x1024, 0x1028, 0x102c,
++};
++#define HR_NCSIS        (sizeof(hr_csis_regs) / sizeof(hr_csis_regs[0]))
++
++static struct {
++	vm_offset_t top, pins, csis, phy, pmu, mmu, cam0, buf;
++	/* power */
++	bool powered;
++	uint8_t pm[0x30];                       /* the S2MPB02 as found, 0x0b..0x2f */
++	bool b1_on, bb_on;
++	uint32_t c1_con, c1_dat, c1_pud, c2_con, c2_dat, k_con, k_pud, mux[2], div[2];
++	/* receiver */
++	bool rx, rx_dead;
++	uint32_t csis_was[HR_NCSIS], mmu_ctrl, iso, phyc, aclk, pclk, rx_mux[4], rx_gate[4];
++	uint32_t frames_last;
++	uint32_t w, h, dt;                      /* the picture in the buffer; w == 0: none */
++	/* I2C */
++	unsigned half_us;                       /* 0: fast, 1 us a half period on the counter */
++	bool stuck;                             /* SCL held low */
++	uint64_t start;
++} hr;
++
++static uint64_t
++hr_ms(void)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - hr.start, &ns);
++	return ns / NSEC_PER_MSEC;
++}
++
++#define HR_LOG(fmt, ...) printf("HEROLTE REAR: %llu " fmt "\n", (unsigned long long)hr_ms(), ##__VA_ARGS__)
++
++static void
++hr_msleep(unsigned ms)
++{
++	uint64_t deadline;
++
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline((event_t)&hr, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* ---- is the front camera in use ------------------------------------------------------------------------------------ */
++
++/* a reader has it open, or its MCLK is routed */
++static bool
++hr_front(void)
++{
++	return cam_ring_wanted() || (hr.pins && ((hr_rd(hr.pins, HR_GPK0) >> 8) & 0xfu) == 2u);
++}
++
++/* or its VDDA is on: for the supplies */
++static bool
++hr_front_power(void)
++{
++	uint8_t v = 0;
++
++	return hr_front() || (herolte_extras_pmic_read(HR_FRONT_LDO13, &v) && (v & 0x80));
++}
++
++/* ---- pins ---------------------------------------------------------------------------------------------------------- */
++
++/* only the bits of mask: these registers hold the front camera's pins as well */
++static void
++hr_field(uint32_t off, uint32_t mask, uint32_t val)
++{
++	boolean_t on = ml_set_interrupts_enabled(FALSE);
++
++	hr_wr(hr.pins, off, (hr_rd(hr.pins, off) & ~mask) | (val & mask));
++	(void)ml_set_interrupts_enabled(on);
++}
++
++/* func, pud (2-bit fields on this controller), level: -1 leaves it */
++static void
++hr_pin(uint32_t bank, unsigned pin, int func, int pud, int level)
++{
++	if (level >= 0) {
++		hr_field(bank + 4, 1u << pin, (uint32_t)level << pin);
++	}
++	if (pud >= 0) {
++		hr_field(bank + 8, 3u << (2 * pin), (uint32_t)pud << (2 * pin));
++	}
++	if (func >= 0) {
++		hr_field(bank, 0xfu << (4 * pin), (uint32_t)func << (4 * pin));
++	}
++}
++
++/* ---- ISP I2C0, bit-banged ------------------------------------------------------------------------------------------ */
++
++static void
++hr_half(void)
++{
++	if (hr.half_us) {
++		delay((int)hr.half_us);
++		return;
++	}
++	uint64_t ticks = 0;
++	nanoseconds_to_absolutetime(NSEC_PER_USEC, &ticks);
++	uint64_t end = mach_absolute_time() + ticks;
++	while (mach_absolute_time() < end) {
++	}
++}
++
++/*
++ * Released (input, the board's pull-up) or driven low (output, the latch 0). The latch is cleared before every low: DAT
++ * reads an input pin's level, so any read-modify-write of DAT (the front's too) leaves that level in the latch.
++ */
++static void
++hr_line(unsigned pin, int high)
++{
++	if (!high) {
++		hr_field(HR_GPC2 + 4, 1u << pin, 0);
++	}
++	hr_field(HR_GPC2, 0xfu << (4 * pin), (high ? 0u : 1u) << (4 * pin));
++	hr_half();
++	if (high && pin == HR_SCL && !hr.stuck) {                       /* clock stretching, bounded */
++		unsigned n = 0;
++		while (!((hr_rd(hr.pins, HR_GPC2 + 4) >> HR_SCL) & 1)) {
++			if (++n > 1000) {
++				hr.stuck = true;
++				break;
++			}
++			delay(1);
++		}
++	}
++}
++
++static int
++hr_sda(void)
++{
++	return (int)((hr_rd(hr.pins, HR_GPC2 + 4) >> HR_SDA) & 1);
++}
++
++static void
++hr_start_cond(void)
++{
++	hr_line(HR_SDA, 1); hr_line(HR_SCL, 1); hr_line(HR_SDA, 0); hr_line(HR_SCL, 0);
++}
++
++static void
++hr_stop_cond(void)
++{
++	hr_line(HR_SDA, 0); hr_line(HR_SCL, 1); hr_line(HR_SDA, 1);
++}
++
++static bool
++hr_byte_out(uint8_t b)
++{
++	if (hr.stuck) {
++		return false;
++	}
++	for (int i = 7; i >= 0; i--) {
++		hr_line(HR_SDA, (b >> i) & 1);
++		hr_line(HR_SCL, 1);
++		hr_line(HR_SCL, 0);
++	}
++	hr_line(HR_SDA, 1);
++	hr_line(HR_SCL, 1);
++	bool ack = !hr_sda();
++	hr_line(HR_SCL, 0);
++	return ack && !hr.stuck;
++}
++
++static uint8_t
++hr_byte_in(bool ack)
++{
++	uint8_t b = 0;
++
++	hr_line(HR_SDA, 1);
++	for (int i = 7; i >= 0; i--) {
++		hr_line(HR_SCL, 1);
++		b = (uint8_t)(b << 1 | hr_sda());
++		hr_line(HR_SCL, 0);
++	}
++	hr_line(HR_SDA, ack ? 0 : 1);
++	hr_line(HR_SCL, 1);
++	hr_line(HR_SCL, 0);
++	hr_line(HR_SDA, 1);
++	return b;
++}
++
++/* 16-bit register address, then n bytes written; false: not acknowledged, or the bus may not be used */
++static bool
++hr_i2c_write(uint8_t a7, uint16_t reg, const uint8_t *p, uint32_t n)
++{
++	if (!hr.powered || hr_front()) {
++		return false;
++	}
++	hr.stuck = false;
++	hr_start_cond();
++	bool ok = hr_byte_out((uint8_t)(a7 << 1)) && hr_byte_out((uint8_t)(reg >> 8)) && hr_byte_out((uint8_t)reg);
++	for (uint32_t i = 0; ok && i < n; i++) {
++		ok = hr_byte_out(p[i]);
++	}
++	hr_stop_cond();
++	return ok;
++}
++
++static bool
++hr_i2c_read(uint8_t a7, uint16_t reg, uint8_t *v, uint32_t n)
++{
++	if (!hr.powered || hr_front()) {
++		return false;
++	}
++	hr.stuck = false;
++	hr_start_cond();
++	bool ok = hr_byte_out((uint8_t)(a7 << 1)) && hr_byte_out((uint8_t)(reg >> 8)) && hr_byte_out((uint8_t)reg);
++	if (ok) {
++		hr_start_cond();
++		ok = hr_byte_out((uint8_t)(a7 << 1 | 1));
++		for (uint32_t i = 0; ok && i < n; i++) {
++			v[i] = hr_byte_in(i + 1 < n);
++		}
++	}
++	hr_stop_cond();
++	return ok && !hr.stuck;
++}
++
++static bool
++hr_w16(uint8_t a7, uint16_t reg, uint16_t v)
++{
++	uint8_t b[2] = { (uint8_t)(v >> 8), (uint8_t)v };
++
++	return hr_i2c_write(a7, reg, b, 2);
++}
++
++static bool
++hr_w8(uint8_t a7, uint16_t reg, uint8_t v)
++{
++	return hr_i2c_write(a7, reg, &v, 1);
++}
++
++static bool
++hr_r16(uint8_t a7, uint16_t reg, uint16_t *v)
++{
++	uint8_t b[2] = { 0, 0 };
++	bool ok = hr_i2c_read(a7, reg, b, 2);
++
++	*v = (uint16_t)(b[0] << 8 | b[1]);
++	return ok;
++}
++
++/* ---- files --------------------------------------------------------------------------------------------------------- */
++
++/* up to max bytes into buf; their number, or -1 */
++static int
++hr_read_file(const char *path, uint8_t *buf, uint32_t max)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int resid = 0;
++
++	if (vnode_open(path, FREAD, 0, 0, &vp, ctx) != 0) {
++		return -1;
++	}
++	int error = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)max, 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid,
++	    vfs_context_proc(ctx));
++	vnode_close(vp, FREAD, ctx);
++	if (error != 0 || resid < 0 || (uint32_t)resid > max) {
++		return -1;
++	}
++	return (int)(max - (uint32_t)resid);
++}
++
++/* a whole file of at least min and at most max bytes, or NULL; free with kfree_data(p, max + 1) */
++static uint8_t *
++hr_load(const char *path, uint32_t min, uint32_t max, uint32_t *len)
++{
++	uint8_t *buf = kalloc_data(max + 1, Z_WAITOK | Z_ZERO);
++
++	if (buf == NULL) {
++		HR_LOG("no memory for %u bytes", max + 1);
++		return NULL;
++	}
++	int n = hr_read_file(path, buf, max + 1);
++	if (n < 0 || (uint32_t)n < min || (uint32_t)n > max) {
++		HR_LOG("%s: %s (%d bytes, %u-%u wanted)", path, n < 0 ? "not read" : "wrong size", n, min, max);
++		kfree_data(buf, max + 1);
++		return NULL;
++	}
++	*len = (uint32_t)n;
++	return buf;
++}
++
++/* ---- power --------------------------------------------------------------------------------------------------------- */
++
++static bool
++hr_maps_power(void)
++{
++	if (!hr.top) {
++		hr.top = ml_io_map(HR_TOP_PA, 0x1000);
++	}
++	if (!hr.pins) {
++		hr.pins = ml_io_map(HR_PINS_PA, 0x1000);
++	}
++	return hr.top && hr.pins;
++}
++
++static bool
++hr_pmic_w(uint8_t reg, uint8_t v)
++{
++	for (unsigned attempt = 0; attempt < 3; attempt++) {
++		if (herolte_extras_pmic_write(reg, v)) {
++			return true;
++		}
++		hr_msleep(1);
++	}
++	HR_LOG("S2MPB02 register %#x not written", reg);
++	return false;
++}
++
++static void
++hr_mclk_set(unsigned n, uint32_t mux, uint32_t div)
++{
++	uint32_t o = 0xb00 + 0x10 * n;
++
++	hr_wr(hr.top, o, mux);
++	for (unsigned t = 0; t < 1000 && ((hr_rd(hr.top, o + 8) >> 12) & 7) != ((mux >> 12) & 7); t++) {
++		delay(1);
++	}
++	hr_wr(hr.top, o + 4, div);
++}
++
++/* resets low, clocks, supplies and pins as found; the supplies the front uses are left if it runs */
++static void
++hr_power_off(void)
++{
++	if (!hr.powered) {
++		HR_LOG("poweroff: not powered");
++		return;
++	}
++	(void)hr_w8(HR_IMX, 0x0100, 0);
++	bool front = hr_front_power();
++	hr_pin(HR_GPC1, 0, 1, 0, 0);
++	hr_pin(HR_GPC1, 2, 1, 0, 0);
++	delay(10);
++	for (unsigned p = 0; p < 2; p++) {
++		hr_field(HR_GPK0, 0xfu << (4 * p), hr.k_con);
++	}
++	for (unsigned n = 0; n < 2; n++) {
++		hr_mclk_set(n, hr.mux[n], hr.div[n]);
++	}
++	bool ok = hr_pmic_w(HR_LDO1, hr.pm[HR_LDO1]);
++	ok = hr_pmic_w(HR_B2CTRL1, hr.pm[HR_B2CTRL1]) && ok;
++	ok = hr_pmic_w(HR_B2CTRL2, hr.pm[HR_B2CTRL2]) && ok;
++	for (unsigned i = HR_NRAILS; i-- > 0;) {
++		if (front && hr_rails[i].reg == HR_LDO7) {
++			continue;
++		}
++		ok = hr_pmic_w(hr_rails[i].reg, hr.pm[hr_rails[i].reg]) && ok;
++	}
++	if (front) {
++		HR_LOG("poweroff: front camera running: LDO7, BUCK1 and BB left as they are");
++	} else {
++		if (hr.bb_on) {
++			ok = hr_pmic_w(HR_BB1CTRL1, hr.pm[HR_BB1CTRL1]) && ok;
++		}
++		if (hr.b1_on) {
++			ok = hr_pmic_w(HR_B1CTRL1, hr.pm[HR_B1CTRL1]) && ok;
++			ok = hr_pmic_w(HR_B1CTRL2, hr.pm[HR_B1CTRL2]) && ok;
++		}
++	}
++	/* this driver's fields of the pin registers, as found */
++	hr_field(HR_GPC2, 0xffu, hr.c2_con);
++	hr_field(HR_GPC2 + 4, 3u, hr.c2_dat);
++	hr_field(HR_GPK0 + 8, 0xfu, hr.k_pud);
++	hr_field(HR_GPC1 + 4, 5u, hr.c1_dat);
++	hr_field(HR_GPC1 + 8, 0x33u, hr.c1_pud);
++	hr_field(HR_GPC1, 0xf0fu, hr.c1_con);
++	hr.powered = false;
++	HR_LOG("poweroff: %s", ok ? "done, as found" : "DONE, BUT A SUPPLY WAS NOT WRITTEN");
++}
++
++static void
++hr_power_on(void)
++{
++	if (hr.powered) {
++		HR_LOG("power: already on");
++		return;
++	}
++	if (!hr_maps_power()) {
++		HR_LOG("power: map failed");
++		return;
++	}
++	if (hr_front_power()) {
++		HR_LOG("power: front camera running: nothing touched");
++		return;
++	}
++	for (unsigned r = HR_B1CTRL1; r <= 0x2f; r++) {
++		hr.pm[r] = 0;
++		if (!herolte_extras_pmic_read((uint8_t)r, &hr.pm[r])) {
++			HR_LOG("power: S2MPB02 register %#x not read: nothing powered", r);
++			return;
++		}
++	}
++	hr.c1_con = hr_rd(hr.pins, HR_GPC1);
++	hr.c1_dat = hr_rd(hr.pins, HR_GPC1 + 4);
++	hr.c1_pud = hr_rd(hr.pins, HR_GPC1 + 8);
++	hr.c2_con = hr_rd(hr.pins, HR_GPC2);
++	hr.c2_dat = hr_rd(hr.pins, HR_GPC2 + 4);
++	hr.k_con = hr_rd(hr.pins, HR_GPK0);
++	hr.k_pud = hr_rd(hr.pins, HR_GPK0 + 8);
++	for (unsigned n = 0; n < 2; n++) {
++		hr.mux[n] = hr_rd(hr.top, 0xb00 + 0x10 * n);
++		hr.div[n] = hr_rd(hr.top, 0xb04 + 0x10 * n);
++	}
++	HR_LOG("power: found B1 %#x/%#x B2 %#x/%#x BB %#x/%#x LDO7 %#x", hr.pm[0x0b], hr.pm[0x0c], hr.pm[0x0d], hr.pm[0x0e],
++	    hr.pm[0x0f], hr.pm[0x10], hr.pm[HR_LDO7]);
++	hr.powered = true;              /* from here on hr_power_off() undoes it */
++	hr.b1_on = hr.bb_on = false;
++	hr.half_us = 20;
++	hr_pin(HR_GPC1, 0, 1, 0, 0);    /* resets low */
++	hr_pin(HR_GPC1, 2, 1, 0, 0);
++	bool ok = true;
++	if ((hr.pm[HR_B1CTRL1] & 0xc0) != 0xc0) {
++		hr.b1_on = true;
++		ok = hr_pmic_w(HR_B1CTRL2, 0x90) && hr_pmic_w(HR_B1CTRL1, (uint8_t)(hr.pm[HR_B1CTRL1] | 0xc0));
++		hr_msleep(1);
++	}
++	if ((hr.pm[HR_BB1CTRL1] & 0xc0) != 0xc0 && 2600 + (hr.pm[HR_BB1CTRL2] & 0x7f) * 25 / 2 <= 4000) {
++		hr.bb_on = true;
++		ok = ok && hr_pmic_w(HR_BB1CTRL1, (uint8_t)(hr.pm[HR_BB1CTRL1] | 0xc0));
++		hr_msleep(1);
++	}
++	for (unsigned i = 0; ok && i < HR_NRAILS; i++) {
++		ok = hr_pmic_w(hr_rails[i].reg, (uint8_t)(0x80 | hr_rails[i].code));
++		if (hr_rails[i].wait_ms) {
++			hr_msleep(hr_rails[i].wait_ms);
++		}
++	}
++	ok = ok && hr_pmic_w(HR_B2CTRL2, HR_B2_CODE) && hr_pmic_w(HR_B2CTRL1, (uint8_t)(hr.pm[HR_B2CTRL1] | 0xc0));
++	hr_msleep(1);
++	ok = ok && hr_pmic_w(HR_LDO1, 0x80 | HR_LDO1_CODE);
++	hr_msleep(1);
++	if (!ok) {
++		HR_LOG("power: a supply was not switched on: powering off");
++		hr_power_off();
++		return;
++	}
++	/* MCLK0 (sensor) and MCLK1 (Companion): OSCCLK undivided, 26 MHz */
++	for (unsigned n = 0; n < 2; n++) {
++		hr_mclk_set(n, hr.mux[n] & ~(7u << 12), hr.div[n] & ~0xffu);
++	}
++	hr_pin(HR_GPK0, 0, 2, 0, -1);
++	hr_pin(HR_GPK0, 1, 2, 0, -1);
++	hr_msleep(2);
++	hr_pin(HR_GPC1, 2, -1, -1, 1);  /* Companion out of reset */
++	delay(300);
++	hr_pin(HR_GPC1, 0, -1, -1, 1);  /* sensor */
++	hr_msleep(10);
++	hr_pin(HR_GPC2, HR_SDA, 0, -1, -1);
++	hr_pin(HR_GPC2, HR_SCL, 0, -1, -1);
++	hr_msleep(1);
++	HR_LOG("power: on; I2C0 SDA %d SCL %u", hr_sda(), (hr_rd(hr.pins, HR_GPC2 + 4) >> HR_SCL) & 1);
++}
++
++static void
++hr_scan(void)
++{
++	static const struct { uint8_t a7; uint16_t reg; const char *who; } ask[] = {
++		{ HR_COMP, 0x0000, "Companion" }, { HR_COMP, 0x0002, "Companion" },
++		{ HR_IMX, 0x0016, "IMX260 model" }, { HR_IMX, 0x0000, "IMX260" },
++	};
++
++	for (unsigned i = 0; i < sizeof(ask) / sizeof(ask[0]); i++) {
++		uint16_t v = 0;
++		if (hr_r16(ask[i].a7, ask[i].reg, &v)) {
++			HR_LOG("scan: %#x (%s) reg 0x%04x = 0x%04x", ask[i].a7, ask[i].who, ask[i].reg, v);
++		} else {
++			HR_LOG("scan: %#x (%s) reg 0x%04x: no answer", ask[i].a7, ask[i].who, ask[i].reg);
++		}
++	}
++}
++
++/* ---- the Companion's firmware (Samsung's fimc_is_comp_loadfirm over I2C) -------------------------------------------- */
++
++static void
++hr_fw(void)
++{
++	uint32_t len = 0;
++
++	if (!hr.powered) {
++		HR_LOG("fw: no power");
++		return;
++	}
++	uint8_t *fw = hr_load(HR_FW, 1024, HR_FW_MAX, &len);
++	if (fw == NULL) {
++		return;
++	}
++	if (len & 1) {
++		HR_LOG("fw: %u bytes, not a firmware", len);
++		kfree_data(fw, HR_FW_MAX + 1);
++		return;
++	}
++	uint16_t sig = 0;
++	(void)hr_r16(HR_COMP, 0x0002, &sig);
++	HR_LOG("fw: %u bytes, CRC32 %02x%02x%02x%02x; 0x0002 before 0x%04x", len, fw[len - 4], fw[len - 3], fw[len - 2],
++	    fw[len - 1], sig);
++	uint64_t t0 = hr_ms();
++	bool ok = hr_w16(HR_COMP, 0x0008, 0x0001);
++	hr_msleep(1);
++	ok = ok && hr_w16(HR_COMP, 0x6028, 0x0008) && hr_w16(HR_COMP, 0x602a, 0x0000);
++	/* 256-byte bursts to the data port, 1 us half periods; a failed one again from its own pointer */
++	uint32_t i = 0, failed = 0, report = 32768;
++	hr.half_us = 0;
++	while (ok && i < len) {
++		uint32_t n = MIN(256u, len - i);
++		if (hr_i2c_write(HR_COMP, 0x6f12, fw + i, n)) {
++			i += n;
++			if ((i & 0xfff) == 0) {
++				hr_msleep(1);           /* others run */
++			}
++		} else if (++failed > 8 || hr_front()) {
++			ok = false;
++		} else {
++			(void)hr_w16(HR_COMP, 0x6028, (uint16_t)((0x80000u + i) >> 16));
++			(void)hr_w16(HR_COMP, 0x602a, (uint16_t)(0x80000u + i));
++		}
++		if (i >= report) {
++			HR_LOG("fw: %u of %u bytes", i, len);
++			report += 32768;
++		}
++	}
++	HR_LOG("fw: written %s, %u of %u bytes, %u retries, %llu ms", ok ? "ok" : "FAILED", i, len, failed,
++	    (unsigned long long)(hr_ms() - t0));
++	/* the Companion's own CRC32 over all but the last 4 bytes */
++	uint16_t done = 0, c0 = 0, c1 = 0;
++	uint32_t size = len - 4;
++	ok = ok && hr_w16(HR_COMP, 0x6c0c, 0) && hr_w16(HR_COMP, 0x6c0e, 0) && hr_w16(HR_COMP, 0x6c04, 0) &&
++	    hr_w16(HR_COMP, 0x6c06, 0) && hr_w16(HR_COMP, 0x6c08, (uint16_t)size) &&
++	    hr_w16(HR_COMP, 0x6c0a, (uint16_t)(size >> 16)) && hr_w16(HR_COMP, 0x6c00, 1);
++	for (unsigned n = 0; ok && n < 1000; n++) {
++		if (hr_r16(HR_COMP, 0x6c14, &done) && done == 1) {
++			break;
++		}
++		hr_msleep(1);
++	}
++	(void)hr_w16(HR_COMP, 0x6c00, 0);
++	(void)hr_r16(HR_COMP, 0x6c0c, &c0);
++	(void)hr_r16(HR_COMP, 0x6c0e, &c1);
++	hr.half_us = 20;
++	uint8_t crc[4] = { (uint8_t)c0, (uint8_t)(c0 >> 8), (uint8_t)c1, (uint8_t)(c1 >> 8) };
++	bool same = ok && done == 1 && memcmp(crc, fw + len - 4, 4) == 0;
++	HR_LOG("fw: CRC32 %s: %02x%02x%02x%02x", done != 1 ? "NOT finished" : same ? "matches" : "DIFFERS", crc[0], crc[1],
++	    crc[2], crc[3]);
++	kfree_data(fw, HR_FW_MAX + 1);
++	if (!same) {
++		HR_LOG("fw: not started");
++		return;
++	}
++	(void)hr_w16(HR_COMP, 0x6048, 0x0001);          /* ARM reset and memory remap */
++	(void)hr_w16(HR_COMP, 0x6014, 0x0001);          /* ARM go */
++	hr_msleep(1);
++	for (unsigned n = 0; n < 10; n++) {
++		(void)hr_r16(HR_COMP, 0x0002, &sig);
++		if (sig == 0x10a0 || sig == 0x10a1) {
++			break;
++		}
++		hr_msleep(10);
++	}
++	uint16_t id = 0;
++	(void)hr_r16(HR_COMP, 0x0000, &id);
++	HR_LOG("fw: %s: 0x0000 0x%04x, 0x0002 0x%04x", (sig == 0x10a0 || sig == 0x10a1) ? "RUNS" : "does not answer", id, sig);
++}
++
++/* ---- the sensor's table: "S7T1", u32 count, then u16 reg, u16 value, u8 width, 3 bytes 0 ---------------------------- */
++
++static void
++hr_tab(void)
++{
++	uint32_t len = 0, n = 0;
++
++	if (!hr.powered) {
++		HR_LOG("tab: no power");
++		return;
++	}
++	uint8_t *tab = hr_load(HR_TAB, 8, HR_TAB_MAX, &len);
++	if (tab == NULL) {
++		return;
++	}
++	n = (uint32_t)tab[4] | (uint32_t)tab[5] << 8 | (uint32_t)tab[6] << 16 | (uint32_t)tab[7] << 24;
++	if (memcmp(tab, "S7T1", 4) != 0 || n == 0 || n > (len - 8) / 8) {
++		HR_LOG("tab: not a table (%u bytes, %u entries)", len, n);
++		kfree_data(tab, HR_TAB_MAX + 1);
++		return;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		if (tab[8 + 8 * i + 4] != 1 && tab[8 + 8 * i + 4] != 2) {
++			HR_LOG("tab: entry %u has width %u: nothing written", i, tab[8 + 8 * i + 4]);
++			kfree_data(tab, HR_TAB_MAX + 1);
++			return;
++		}
++	}
++	uint32_t failed = 0, skipped = 0;
++	for (uint32_t i = 0; i < n; i++) {
++		const uint8_t *e = tab + 8 + 8 * i;
++		uint16_t reg = (uint16_t)(e[0] | e[1] << 8), v = (uint16_t)(e[2] | e[3] << 8);
++		unsigned width = e[4];
++		/* nothing here may start the stream: mode_select is the byte at 0x0100 */
++		if ((reg == 0x0100 && (width == 1 ? (v & 0xff) : (v >> 8)) != 0) || (reg == 0x00ff && width == 2 && (v & 0xff))) {
++			skipped++;
++			continue;
++		}
++		bool ok = false;
++		for (unsigned t = 0; t < 2 && !ok; t++) {
++			ok = width == 2 ? hr_w16(HR_IMX, reg, v) : hr_w8(HR_IMX, reg, (uint8_t)v);
++		}
++		if (!ok && failed++ < 8) {
++			HR_LOG("tab: write 0x%04x = %#x (width %u) failed", reg, v, width);
++		}
++		if (failed >= 32) {
++			HR_LOG("tab: given up at entry %u", i);
++			break;
++		}
++		if (i % 16 == 15) {
++			hr_msleep(1);
++		}
++	}
++	kfree_data(tab, HR_TAB_MAX + 1);
++	HR_LOG("tab: %u entries, %u failed, %u stream-on skipped", n, failed, skipped);
++}
++
++/* ---- the receiver: CSIS0 -------------------------------------------------------------------------------------------- */
++
++static bool
++hr_overlaps(uint64_t base, uint64_t size)
++{
++	return base < (uint64_t)HR_BUF + HR_BUF_LEN && base + size > HR_BUF;
++}
++
++/* the frame memory is in no range the device tree gave XNU as RAM */
++static bool
++hr_buffer_free(void)
++{
++	DTEntry chosen;
++	const void *p = NULL, *q = NULL;
++	unsigned n = 0, m = 0;
++	uint64_t range[2];
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "dram-base", &p, &n) != kSuccess || n != 8 ||
++	    SecureDTGetProperty(chosen, "dram-size", &q, &m) != kSuccess || m != 8) {
++		return false;
++	}
++	memcpy(&range[0], p, 8);
++	memcpy(&range[1], q, 8);
++	if (hr_overlaps(range[0], range[1])) {
++		return false;
++	}
++	if (SecureDTGetProperty(chosen, "hakios-extra-ram", &p, &n) == kSuccess) {
++		if (n % sizeof(range) != 0) {
++			return false;
++		}
++		for (unsigned i = 0; i < n / sizeof(range); i++) {
++			memcpy(range, (const uint8_t *)p + i * sizeof(range), sizeof(range));
++			if (hr_overlaps(range[0], range[1])) {
++				return false;
++			}
++		}
++	}
++	return true;
++}
++
++static bool
++hr_maps_rx(void)
++{
++	if (!hr.pmu) {
++		hr.pmu = ml_io_map(HR_PMU_PA, 0x5000);
++	}
++	if (!hr.csis) {
++		hr.csis = ml_io_map(HR_CSIS_PA, 0x2000);
++	}
++	if (!hr.phy) {
++		hr.phy = ml_io_map(HR_PHY_PA, 0x1000);
++	}
++	if (!hr.mmu) {
++		hr.mmu = ml_io_map(HR_MMU_PA, 0x1000);
++	}
++	if (!hr.cam0) {
++		hr.cam0 = ml_io_map(HR_CAM0_PA, 0x1000);
++	}
++	if (!hr.buf) {
++		if (!hr_buffer_free()) {
++			HR_LOG("rx: the device tree does not keep %#x out of RAM", HR_BUF);
++			return false;
++		}
++		hr.buf = hakios_physmap_cached(HR_BUF, HR_BUF_LEN);
++	}
++	return hr.pmu && hr.csis && hr.phy && hr.mmu && hr.cam0 && hr.buf;
++}
++
++static void
++hr_csis_reset(void)
++{
++	hr_wr(hr.csis, 0x4, hr_rd(hr.csis, 0x4) & ~1u);
++	hr_wr(hr.csis, 0x24, hr_rd(hr.csis, 0x24) & ~1u);
++	hr_wr(hr.csis, 0x4, hr_rd(hr.csis, 0x4) | 2u);
++	for (unsigned n = 0; n < 100 && (hr_rd(hr.csis, 0x4) & 2u); n++) {
++		delay(10);
++	}
++}
++
++static void
++hr_rx_off(void)
++{
++	if (!hr.rx) {
++		HR_LOG("rxoff: not running");
++		return;
++	}
++	hr_wr(hr.csis, 0x1000, hr_rd(hr.csis, 0x1000) | 1u);    /* DMA off */
++	hr_msleep(40);
++	hr_csis_reset();
++	bool reset = !(hr_rd(hr.csis, 0x4) & 2u);
++	uint32_t frm = hr_rd(hr.csis, 0x100);
++	hr_msleep(50);
++	bool stopped = hr_rd(hr.csis, 0x100) == frm;
++	for (unsigned i = 0; i < HR_NCSIS; i++) {
++		hr_wr(hr.csis, hr_csis_regs[i], hr.csis_was[i]);
++	}
++	for (unsigned n = 0; n < 4; n++) {
++		hr_wr(hr.cam0, 0x220 + 4 * n, hr.rx_mux[n]);
++		hr_wr(hr.cam0, 0x848 + 4 * n, hr.rx_gate[n]);
++	}
++	hr_wr(hr.phy, 0x40, hr.phyc & ~2u);
++	hr_wr(hr.phy, 0x40, hr.phyc);
++	hr_wr(hr.pmu, 0x70c, hr.iso);
++	hr_wr(hr.mmu, 0, hr.mmu_ctrl);
++	hr_wr(hr.cam0, 0x804, hr.pclk);
++	hr_wr(hr.cam0, 0x800, hr.aclk);
++	hr.rx = false;
++	if (!reset || !stopped) {
++		hr.rx_dead = true;
++		HR_LOG("rxoff: the DMA was not seen stopped: no further rx");
++		return;
++	}
++	HR_LOG("rxoff: done, as found");
++}
++
++static void
++hr_rx_on(uint32_t settle, uint32_t lanes, uint32_t dt, uint32_t w, uint32_t h)
++{
++	if (w == 0 || w > HR_W_MAX || h == 0 || h > HR_H_MAX || (uint64_t)w * h * 2 > HR_BUF_LEN || settle > 255 ||
++	    lanes < 1 || lanes > 4 || dt > 0x3f) {
++		HR_LOG("rx: out of range (settle %u lanes %u dt %#x %u x %u)", settle, lanes, dt, w, h);
++		return;
++	}
++	if (hr.rx) {
++		hr_rx_off();
++	}
++	if (hr.rx_dead) {
++		HR_LOG("rx: refused, an earlier DMA did not stop");
++		return;
++	}
++	if (!hr_maps_rx()) {
++		HR_LOG("rx: map failed");
++		return;
++	}
++	/* a read of a block whose domain is off hangs */
++	uint32_t cam0 = hr_rd(hr.pmu, 0x4024);
++	if ((cam0 & 0xf) != 0xf) {
++		HR_LOG("rx: CAM0's power domain is off (%#x): not touched", cam0);
++		return;
++	}
++	if (hr.w != w || hr.h != h) {
++		/* filled once a size, so that one setting's picture outlives the next that brings none */
++		memset((void *)hr.buf, HR_FILL, (size_t)w * h * 2);
++		flush_dcache(hr.buf, w * h * 2, 0);
++		HR_LOG("rx: buffer %u bytes filled with %#x", w * h * 2, HR_FILL);
++	}
++	hr.w = w;
++	hr.h = h;
++	hr.dt = dt;
++	hr.mmu_ctrl = hr_rd(hr.mmu, 0);
++	hr.iso = hr_rd(hr.pmu, 0x70c);
++	hr.phyc = hr_rd(hr.phy, 0x40);
++	hr.aclk = hr_rd(hr.cam0, 0x800);
++	hr.pclk = hr_rd(hr.cam0, 0x804);
++	for (unsigned n = 0; n < 4; n++) {
++		hr.rx_mux[n] = hr_rd(hr.cam0, 0x220 + 4 * n);
++		hr.rx_gate[n] = hr_rd(hr.cam0, 0x848 + 4 * n);
++	}
++	hr_wr(hr.cam0, 0x800, hr.aclk | 1u);
++	hr_wr(hr.cam0, 0x804, hr.pclk | 1u);
++	for (unsigned i = 0; i < HR_NCSIS; i++) {
++		hr.csis_was[i] = hr_rd(hr.csis, hr_csis_regs[i]);
++	}
++	hr.rx = true;                   /* from here on hr_rx_off() undoes it */
++	hr_wr(hr.mmu, 0, 0);
++	hr_wr(hr.pmu, 0x70c, hr.iso | 1);
++	hr_wr(hr.phy, 0x40, hr.phyc & ~2u);
++	hr_wr(hr.phy, 0x40, hr.phyc | 2u);
++	for (unsigned n = 0; n < 4; n++) {
++		hr_wr(hr.cam0, 0x220 + 4 * n, hr.rx_mux[n] | (1u << 12));
++		hr_wr(hr.cam0, 0x848 + 4 * n, hr.rx_gate[n] | 1u);
++	}
++	vm_offset_t csis = hr.csis;
++	hr_csis_reset();
++	for (unsigned vc = 0; vc < 4; vc++) {
++		hr_wr(csis, 0x1000 + vc * 0x100, (hr_rd(csis, 0x1000 + vc * 0x100) | 1u) & ~2u);
++	}
++	hr_wr(csis, 0x24, (hr_rd(csis, 0x24) & ~(0xffu << 24) & ~(0xfu << 1)) | (settle << 24) | (((1u << lanes) - 1) << 1));
++	hr_wr(csis, 0x4, (hr_rd(csis, 0x4) & ~(3u << 8) & ~(1u << 12) & ~(3u << 10)) | ((lanes - 1) << 8));
++	hr_wr(csis, 0x40, (hr_rd(csis, 0x40) & ~0x1fffu) | (dt << 2) | (1u << 12));
++	hr_wr(csis, 0x44, (h << 16) | w);
++	hr_wr(csis, 0x1004, hr_rd(csis, 0x1004) & ~(3u << 14));
++	for (uint32_t a = 0x1010; a <= 0x102c; a += 4) {
++		hr_wr(csis, a, HR_BUF);
++	}
++	for (uint32_t a = 0x1010; a <= 0x102c; a += 4) {
++		uint32_t at = hr_rd(csis, a);
++		if (at != HR_BUF) {
++			HR_LOG("rx: DMA pointer %#x reads %#x: not started", a, at);
++			hr_rx_off();
++			return;
++		}
++	}
++	hr_wr(csis, 0x1000, (hr_rd(csis, 0x1000) & ~1u) | 2u);
++	hr_wr(csis, 0x14, hr_rd(csis, 0x14));
++	hr_wr(csis, 0x1c, hr_rd(csis, 0x1c));
++	hr_wr(csis, 0x4, hr_rd(csis, 0x4) | (0xfu << 16));
++	hr_wr(csis, 0x24, hr_rd(csis, 0x24) | 1u);
++	hr_wr(csis, 0x4, hr_rd(csis, 0x4) | 1u);
++	hr.frames_last = hr_rd(csis, 0x100);
++	HR_LOG("rx: on, settle %u lanes %u dt %#x %u x %u; CSIS0 version %#x", settle, lanes, dt, w, h, hr_rd(csis, 0));
++}
++
++static void
++hr_stat(void)
++{
++	if (!hr.rx) {
++		HR_LOG("stat: rx is not running");
++		return;
++	}
++	uint32_t s0 = hr_rd(hr.csis, 0x14), s1 = hr_rd(hr.csis, 0x1c), frm = hr_rd(hr.csis, 0x100);
++	HR_LOG("stat: frames %u (+%u) INT_SRC0 %#x INT_SRC1 %#x DMA bytes %u DPHY %#x", frm, frm - hr.frames_last, s0, s1,
++	    hr_rd(hr.csis, 0x1040), hr_rd(hr.csis, 0x20));
++	HR_LOG("stat: start %u end %u SOT_HS %u lostFS %u lostFE %u ovf %u cfg %u ECC %u CRC %u ID %u", (s0 >> 24) & 1,
++	    (s0 >> 20) & 1, (s0 >> 16) & 1, (s0 >> 12) & 1, (s0 >> 8) & 1, (s0 >> 4) & 1, (s0 >> 3) & 1, (s0 >> 2) & 1,
++	    (s0 >> 1) & 1, s0 & 1);
++	hr_wr(hr.csis, 0x14, s0);       /* write one to clear */
++	hr_wr(hr.csis, 0x1c, s1);
++	hr.frames_last = frm;
++}
++
++/* ---- looking at the buffer ------------------------------------------------------------------------------------------ */
++
++struct hr_stats {
++	uint32_t min[4], max[4], mean[4], n[4];
++};
++
++/*
++ * The four places of the 2x2 cell (0 1 above, 2 3 below), sampled: about 128 x 128 cells. packed: MIPI RAW10, 4 pixels in
++ * 5 bytes, lines of w * 5 / 4; else 16 bits a pixel. false: the packing does not fit this width.
++ */
++static bool
++hr_bayer(const uint8_t *buf, uint32_t w, uint32_t h, bool packed, struct hr_stats *s)
++{
++	uint64_t sum[4] = { 0, 0, 0, 0 };
++
++	if (w < 4 || h < 2 || (packed && w % 4 != 0)) {
++		return false;
++	}
++	for (unsigned k = 0; k < 4; k++) {
++		s->min[k] = 0xffff;
++		s->max[k] = s->mean[k] = s->n[k] = 0;
++	}
++	size_t line = packed ? (size_t)w / 4 * 5 : (size_t)w * 2;
++	uint32_t ystep = MAX(h / 256, 1u) * 2, xstep = MAX(w / 512, 1u) * 4;
++	for (uint32_t y = 0; y + 1 < h; y += ystep) {
++		for (uint32_t x = 0; x + 3 < w; x += xstep) {
++			for (unsigned k = 0; k < 4; k++) {
++				const uint8_t *l = buf + (y + (k >> 1)) * line;
++				uint32_t px = x + (k & 1), v;
++				if (packed) {
++					const uint8_t *g = l + px / 4 * 5;
++					v = (uint32_t)g[px % 4] << 2 | ((g[4] >> (2 * (px % 4))) & 3u);
++				} else {
++					v = (uint32_t)(l[2 * px] | l[2 * px + 1] << 8) & 0x3ffu;
++				}
++				s->min[k] = MIN(s->min[k], v);
++				s->max[k] = MAX(s->max[k], v);
++				sum[k] += v;
++				s->n[k]++;
++			}
++		}
++	}
++	for (unsigned k = 0; k < 4; k++) {
++		s->mean[k] = s->n[k] ? (uint32_t)(sum[k] / s->n[k]) : 0;
++	}
++	return true;
++}
++
++static void
++hr_look(void)
++{
++	if (!hr.buf || hr.w == 0) {
++		HR_LOG("look: no buffer (no rx yet)");
++		return;
++	}
++	uint32_t len = hr.w * hr.h * 2, changed = 0, last = 0;
++	const uint8_t *b = (const uint8_t *)hr.buf;
++
++	flush_dcache(hr.buf, len, 0);           /* the DMA wrote past the caches */
++	for (uint32_t i = 0; i < len; i++) {
++		if (b[i] != HR_FILL) {
++			changed++;
++			last = i;
++		}
++		if ((i & 0xfffff) == 0xfffff) {
++			hr_msleep(1);
++		}
++	}
++	HR_LOG("look: %u x %u: %u of %u bytes not %#x, the last at +%#x", hr.w, hr.h, changed, len, HR_FILL, last);
++	for (unsigned row = 0; row < 2; row++) {
++		const uint8_t *p = b + 16 * row;
++		HR_LOG("look: +%02x: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x", 16 * row,
++		    p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
++	}
++	if (hr.dt != 0x2b) {
++		return;
++	}
++	/* both readings: which one is right shows in where the last written byte is and in the numbers */
++	for (unsigned packed = 0; packed < 2; packed++) {
++		struct hr_stats s;
++		if (!hr_bayer(b, hr.w, hr.h, packed, &s)) {
++			continue;
++		}
++		for (unsigned k = 0; k < 4; k++) {
++			HR_LOG("look: %s Bayer %u: min %u max %u mean %u (%u samples)", packed ? "packed10" : "16-bit", k,
++			    s.min[k], s.max[k], s.mean[k], s.n[k]);
++		}
++	}
++}
++
++static void
++hr_save(void)
++{
++	if (!hr.buf || hr.w == 0) {
++		HR_LOG("save: no buffer (no rx yet)");
++		return;
++	}
++	uint32_t len = hr.w * hr.h * 2, done = 0;
++	uint8_t *chunk = kalloc_data(HR_CHUNK, Z_WAITOK);
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++
++	if (chunk == NULL) {
++		HR_LOG("save: no memory");
++		return;
++	}
++	int error = vnode_open(HR_RAW, FWRITE | O_CREAT | O_TRUNC, 0644, 0, &vp, ctx);
++	if (error != 0) {
++		HR_LOG("save: %s: error %d", HR_RAW, error);
++		kfree_data(chunk, HR_CHUNK);
++		return;
++	}
++	/* vnode_open leaves O_TRUNC to its callers */
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_data_size, 0);
++	error = vnode_setattr(vp, &va, ctx);
++	flush_dcache(hr.buf, len, 0);
++	while (error == 0 && done < len) {
++		uint32_t n = MIN(HR_CHUNK, len - done);
++		int resid = 0;
++		memcpy(chunk, (const uint8_t *)hr.buf + done, n);
++		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)chunk, (int)n, (off_t)done, UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx),
++		    &resid, vfs_context_proc(ctx));
++		if (error == 0 && resid != 0) {
++			error = EIO;
++		}
++		done += n;
++	}
++	(void)vnode_close(vp, FWRITE, ctx);
++	kfree_data(chunk, HR_CHUNK);
++	HR_LOG("save: %s: %u x %u, %u bytes, error %d", HR_RAW, hr.w, hr.h, done, error);
++}
++
++/* ---- the command file ----------------------------------------------------------------------------------------------- */
++
++#define HR_ARGS         6u
++#define HR_LINE_MAX     200u
++#define HR_WAIT_MAX     10000u
++
++/* decimal or 0x hex, the whole of s, at most max */
++static bool
++hr_number(const char *s, uint32_t max, uint32_t *out)
++{
++	uint32_t base = 10;
++	uint64_t v = 0;
++
++	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
++		base = 16;
++		s += 2;
++	}
++	if (!*s) {
++		return false;
++	}
++	for (; *s; s++) {
++		uint32_t d;
++		if (*s >= '0' && *s <= '9') {
++			d = (uint32_t)(*s - '0');
++		} else if (*s >= 'a' && *s <= 'f') {
++			d = (uint32_t)(*s - 'a') + 10;
++		} else if (*s >= 'A' && *s <= 'F') {
++			d = (uint32_t)(*s - 'A') + 10;
++		} else {
++			return false;
++		}
++		if (d >= base) {
++			return false;
++		}
++		v = v * base + d;
++		if (v > max) {
++			return false;
++		}
++	}
++	*out = (uint32_t)v;
++	return true;
++}
++
++static void
++hr_cmd_read(uint8_t a7, uint32_t reg, uint32_t count, unsigned width)
++{
++	uint32_t v[8];
++
++	for (uint32_t i = 0; i < count; i += 8) {
++		uint32_t n = MIN(8u, count - i), first = (reg + i * width) & 0xffff;
++		char text[8 * 8 + 1];
++		int o = 0;
++		text[0] = 0;
++		for (uint32_t k = 0; k < n; k++) {
++			uint8_t b[2] = { 0, 0 };
++			bool ok = hr_i2c_read(a7, (uint16_t)(first + k * width), b, width);
++			v[k] = width == 2 ? (uint32_t)b[0] << 8 | b[1] : b[0];
++			if (ok) {
++				o += snprintf(text + o, sizeof(text) - (size_t)o, width == 2 ? " %04x" : " %02x", v[k]);
++			} else {
++				o += snprintf(text + o, sizeof(text) - (size_t)o, width == 2 ? " ----" : " --");
++			}
++		}
++		HR_LOG("r%s %#x 0x%04x:%s", width == 2 ? "" : "8", a7, first, text);
++	}
++}
++
++static void
++hr_cmd_wait(uint8_t a7, uint16_t reg, uint16_t mask, uint16_t value, uint32_t ms)
++{
++	uint64_t t0 = hr_ms();
++	uint16_t v = 0;
++
++	for (uint32_t waited = 0;; waited += 5) {
++		bool ok = hr_r16(a7, reg, &v);
++		if (ok && (v & mask) == value) {
++			HR_LOG("wait %#x 0x%04x: 0x%04x after %llu ms", a7, reg, v, (unsigned long long)(hr_ms() - t0));
++			return;
++		}
++		if (waited >= ms || hr_ms() - t0 >= ms) {
++			HR_LOG("wait %#x 0x%04x: TIMEOUT after %llu ms, last %s 0x%04x", a7, reg,
++			    (unsigned long long)(hr_ms() - t0), ok ? "value" : "no answer", v);
++			return;
++		}
++		hr_msleep(5);
++	}
++}
++
++/* one line, already cut at '#'; false: `end` */
++static bool
++hr_command(char *line, unsigned number)
++{
++	char *t[HR_ARGS + 1];
++	unsigned n = 0;
++	uint32_t a[HR_ARGS] = { 0 };
++
++	for (char *p = line; *p;) {
++		while (*p == ' ' || *p == '\t' || *p == '\r') {
++			*p++ = 0;
++		}
++		if (!*p) {
++			break;
++		}
++		if (n > HR_ARGS) {
++			break;
++		}
++		if (n < HR_ARGS + 1) {
++			t[n++] = p;
++		}
++		while (*p && *p != ' ' && *p != '\t' && *p != '\r') {
++			p++;
++		}
++	}
++	if (n == 0) {
++		return true;
++	}
++	const char *c = t[0];
++	int args = (int)n - 1;
++	/* every argument is a number of at most 16 bits */
++	for (int i = 0; i < args; i++) {
++		if (!hr_number(t[i + 1], 0xffff, &a[i])) {
++			HR_LOG("line %u: %s: bad number", number, c);
++			return true;
++		}
++	}
++#define HR_IS(name, lo, hi) (!strcmp(c, name) && args >= (lo) && args <= (hi))
++	if (HR_IS("power", 0, 0)) {
++		hr_power_on();
++	} else if (HR_IS("scan", 0, 0)) {
++		hr_scan();
++	} else if (HR_IS("fw", 0, 0)) {
++		hr_fw();
++	} else if (HR_IS("tab", 0, 0)) {
++		hr_tab();
++	} else if ((HR_IS("w", 3, 3) || HR_IS("b", 3, 3)) && a[0] >= 0x08 && a[0] <= 0x77 &&
++	    a[2] <= (c[0] == 'b' ? 0xffu : 0xffffu)) {
++		bool ok = c[0] == 'b' ? hr_w8((uint8_t)a[0], (uint16_t)a[1], (uint8_t)a[2])
++		    : hr_w16((uint8_t)a[0], (uint16_t)a[1], (uint16_t)a[2]);
++		HR_LOG("%s %#x 0x%04x = %#x %s", c, a[0], a[1], a[2], ok ? "ok" : "FAILED");
++	} else if ((HR_IS("r", 2, 3) || HR_IS("r8", 2, 3)) && a[0] >= 0x08 && a[0] <= 0x77 &&
++	    (args < 3 || (a[2] >= 1 && a[2] <= 32))) {
++		hr_cmd_read((uint8_t)a[0], a[1], args < 3 ? 1 : a[2], c[1] ? 1 : 2);
++	} else if (HR_IS("wait", 5, 5) && a[0] >= 0x08 && a[0] <= 0x77 && a[4] <= HR_WAIT_MAX) {
++		hr_cmd_wait((uint8_t)a[0], (uint16_t)a[1], (uint16_t)a[2], (uint16_t)a[3], a[4]);
++	} else if (HR_IS("ms", 1, 1) && a[0] <= HR_WAIT_MAX) {
++		hr_msleep(a[0]);
++		HR_LOG("ms %u", a[0]);
++	} else if (HR_IS("rx", 1, 5)) {
++		hr_rx_on(a[0], args > 1 ? a[1] : 4, args > 2 ? a[2] : 0x2b, args > 3 ? a[3] : 2016, args > 4 ? a[4] : 1512);
++	} else if (HR_IS("stat", 0, 0)) {
++		hr_stat();
++	} else if (HR_IS("rxoff", 0, 0)) {
++		hr_rx_off();
++	} else if (HR_IS("look", 0, 0)) {
++		hr_look();
++	} else if (HR_IS("save", 0, 0)) {
++		hr_save();
++	} else if (HR_IS("poweroff", 0, 0)) {
++		hr_power_off();
++	} else if (HR_IS("end", 0, 0)) {
++		HR_LOG("end");
++		return false;
++	} else {
++		HR_LOG("line %u: %s: unknown command or wrong arguments", number, c);
++	}
++#undef HR_IS
++	return true;
++}
++
++/* the whole file, then everything that is still on goes off */
++static void
++hr_script(const char *text, uint32_t len)
++{
++	char line[HR_LINE_MAX + 1];
++	uint32_t at = 0;
++	unsigned number = 0;
++	bool more = true;
++
++	while (more && at < len) {
++		uint32_t n = 0;
++		while (at + n < len && text[at + n] != '\n') {
++			n++;
++		}
++		number++;
++		uint32_t keep = 0;
++		while (keep < n && text[at + keep] != '#') {
++			keep++;
++		}
++		if (keep > HR_LINE_MAX) {
++			HR_LOG("line %u: too long", number);
++		} else {
++			memcpy(line, text + at, keep);
++			line[keep] = 0;
++			more = hr_command(line, number);
++		}
++		at += n + 1;
++	}
++	if (hr.rx) {
++		hr_rx_off();
++	}
++	if (hr.powered) {
++		hr_power_off();
++	}
++	HR_LOG("done after %u lines", number);
++}
++
++static void
++hr_run(uint32_t delay_s)
++{
++	for (uint32_t i = 0; i < delay_s; i++) {
++		hr_msleep(1000);
++	}
++	uint8_t *text = kalloc_data(HR_SEQ_MAX + 1, Z_WAITOK);
++	if (text == NULL) {
++		HR_LOG("no memory");
++		return;
++	}
++	int n = -1;
++	for (unsigned tries = 0;; tries++) {            /* every 5 s for 2 minutes */
++		n = hr_read_file(HR_SEQ, text, HR_SEQ_MAX + 1);
++		if (n >= 0 || tries >= 24) {
++			break;
++		}
++		hr_msleep(5000);
++	}
++	if (n < 0) {
++		HR_LOG("no %s: given up", HR_SEQ);
++	} else if ((uint32_t)n > HR_SEQ_MAX) {
++		HR_LOG("%s is over %u bytes: not run", HR_SEQ, HR_SEQ_MAX);
++	} else {
++		HR_LOG("%s: %d bytes", HR_SEQ, n);
++		hr_script((const char *)text, (uint32_t)n);
++	}
++	kfree_data(text, HR_SEQ_MAX + 1);
++}
++
++static void
++hr_thread(void *arg, __unused wait_result_t wr)
++{
++	hr_run((uint32_t)(uintptr_t)arg);
++	(void)thread_terminate(current_thread());
++}
++
++/* from bsdinit_task(). No camera hardware is touched here. */
++void
++herolte_rearcam27_start(void)
++{
++	static bool started;
++	int arg = 0;
++	thread_t th;
++
++	if (started || !PE_parse_boot_argn("herorear", &arg, sizeof(arg)) || arg <= 0) {
++		return;
++	}
++	started = true;
++	hr.start = mach_absolute_time();
++	hr.half_us = 20;
++	uint32_t delay_s = MIN((uint32_t)arg, 3600u);
++	if (kernel_thread_start(hr_thread, (void *)(uintptr_t)delay_s, &th) != KERN_SUCCESS) {
++		printf("HEROLTE REAR: no thread\n");
++		return;
++	}
++	thread_deallocate(th);
++	HR_LOG("herorear=%d: %s in %u s", arg, HR_SEQ, delay_s);
++}
++#endif /* HEROLTE, not STARLTE */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 1d001d4..7c0ff33 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1272,6 +1272,9 @@
+ 	/* the front camera, herocam=1 (bsd/dev/herolte_cam27.c) */
+ 	extern void herolte_cam27_start(void);
+ 	herolte_cam27_start();
++	/* the rear camera's experiment driver, herorear=N (bsd/dev/herolte_rearcam27.c) */
++	extern void herolte_rearcam27_start(void);
++	herolte_rearcam27_start();
+ 	/* Bluetooth, boot-arg herobt= (bsd/dev/herolte_bt27.c) */
+ 	extern void herolte_bt27_start(void);
+ 	herolte_bt27_start();
