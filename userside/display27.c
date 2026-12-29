@@ -169,6 +169,21 @@ PRESS(hdown, "Home down")
 PRESS(hup, "Home up")
 PRESS(haction, "Home action")
 
+/* ---- the clock's icon ---- */
+
+/*
+ * Its second hand glides, and for it the whole home screen is drawn 52 times a second, always: half a core and the GPU (S7's logs of 29
+ * December 2026). It ticks once a second instead, which is iOS's own way in Low Power Mode.
+ */
+static BOOL (*was_sweeps)(id, SEL);
+static BOOL
+my_sweeps(id self, SEL cmd)
+{
+	(void)self;
+	(void)cmd;
+	return NO;
+}
+
 /* ---- the hooks ---- */
 
 static struct hook {
@@ -190,6 +205,7 @@ static struct hook {
 	H("SBBacklightController", "screenIsOn", my_ison, was_ison, false),
 	H("SBBacklightController", "screenIsDim", my_isdim, was_isdim, false),
 	H("SBBacklightController", "setBacklightState:source:animated:completion:", my_set, was_set, false),
+	H("SBHClockApplicationIconImageView", "sweepsSecondHand", my_sweeps, was_sweeps, false),
 #undef H
 };
 

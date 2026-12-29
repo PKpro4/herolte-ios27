@@ -670,6 +670,9 @@ tour(void *context)
  * processors, none has: each was ended and started again, over and over, at a whole core's cost (S7's logs of 29 December
  * 2026: Weather's eight times in five minutes). WidgetKit's function that says the time answers 3 minutes more. Only if its code is the one
  * of iOS 27.2.1 (24B156); this program's own copy of the page is written, nobody else's.
+ *
+ * The questions that count nothing (which widgets are there, their relevance, ...) have their times in a table, 30 s most of
+ * them: they get the 3 minutes too, or a program was ended while it still answered the first of these (seen after that).
  */
 #define WIDGET_TIME_AT  0x1a82d4u
 
@@ -678,12 +681,13 @@ widgets_have_time(void)
 {
 	static const uint32_t was[] = { 0xf9400288, 0x39402289, 0x7100053f, 0x5400012d, 0x7100093f, 0x54000240, 0x71000d3f, 0x54000281,
 		0x9e620100, 0x1e649001, 0x1e610800, 0xd65f03c0, 0x9e620100, 0x1e629001, 0x1e612801, 0x1e649002, 0x1e626821, 0x1e622800,
-		0x1e669002, 0x1e626800, 0x7100013f, 0x1e600c20, 0xd65f03c0, 0x9e620100, 0x1e67d001, 0x1e610800, 0xd65f03c0 };
+		0x1e669002, 0x1e626800, 0x7100013f, 0x1e600c20, 0xd65f03c0, 0x9e620100, 0x1e67d001, 0x1e610800, 0xd65f03c0,
+		0x90000429, 0x913a0129, 0xfc687920, 0xd65f03c0 };
 	static const uint32_t now[] = {
 		0xf9400288,     /* ldr x8, [x20]          how many are asked for */
 		0x39402289,     /* ldrb w9, [x20, #8]     of what */
 		0x71000d3f,     /* cmp w9, #3 */
-		0x54000308,     /* b.hi 1f                the ones that count nothing: as before, from its table */
+		0x54000108,     /* b.hi 1f                the ones that count nothing */
 		0x9e620100,     /* scvtf d0, x8 */
 		0x1e67d001,     /* fmov d1, #30.0 */
 		0x1e610800,     /* fmul d0, d0, d1 */
@@ -691,6 +695,13 @@ widgets_have_time(void)
 		0x1e620121,     /* scvtf d1, w9 */
 		0x1e612800,     /* fadd d0, d0, d1 */
 		0xd65f03c0,     /* ret */
+		0x90000429,     /* 1: adrp x9, its table  (the function's own three, from its end) */
+		0x913a0129,     /*    add x9, x9, #0xe80 */
+		0xfc687920,     /*    ldr d0, [x9, x8, lsl #3] */
+		0x52801689,     /*    mov w9, #180 */
+		0x1e620121,     /*    scvtf d1, w9 */
+		0x1e612800,     /*    fadd d0, d0, d1 */
+		0xd65f03c0,     /*    ret */
 	};
 	const char *how = "no WidgetKit";
 
