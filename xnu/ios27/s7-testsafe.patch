@@ -1,0 +1,128 @@
+diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
+index bee8523..e4de901 100644
+--- a/bsd/dev/herolte_battery.c
++++ b/bsd/dev/herolte_battery.c
+@@ -219,6 +219,8 @@ fg_bus_setup(void)
+  * Boot-args herochgwdt=0: read only; herochgma=N: the input limit (0: the bootloader's; at most 2000).
+  */
+ #define CHG_ADDR        0x69u
++#define MUIC_ADDR       0x25u           /* the same chip's cable detector */
++#define MUIC_STATUS2    0x05            /* CHGTYP, bits 2:0: 0 nothing, 1 a computer's port, 2 one that charges, 3 a charger, 4-6 others */
+ #define CHG_DETAILS_00  0xb3
+ #define CHG_DETAILS_01  0xb4
+ #define CHG_CNFG_00     0xb7
+@@ -231,12 +233,12 @@ fg_bus_setup(void)
+ #define CHG_SOC_MAX_C   85
+ 
+ static bool
+-chg_byte(uint8_t reg, uint8_t *value)
++chg_byte_at(uint8_t slave, uint8_t reg, uint8_t *value)
+ {
+ 	bool ok = false;
+ 	for (unsigned attempt = 0; attempt < 3 && !ok; attempt++) {
+ 		lck_mtx_lock(&fg_bus_mtx);
+-		fg_addr = CHG_ADDR;
++		fg_addr = slave;
+ 		ok = fg_message(false, &reg, 1, false) && fg_message(true, value, 1, true);
+ 		fg_addr = FG_ADDR;
+ 		lck_mtx_unlock(&fg_bus_mtx);
+@@ -247,6 +249,12 @@ chg_byte(uint8_t reg, uint8_t *value)
+ 	return ok;
+ }
+ 
++static bool
++chg_byte(uint8_t reg, uint8_t *value)
++{
++	return chg_byte_at(CHG_ADDR, reg, value);
++}
++
+ static bool
+ chg_write(uint8_t reg, uint8_t value)
+ {
+@@ -294,10 +302,13 @@ herolte_chg_poll(bool *external, bool *charging, bool *full, int *temp_dc)
+ 	if (kick && fit && (c0 & CHG_WDTEN)) {
+ 		cleared = chg_write(CHG_CNFG_06, (uint8_t)(c6 | CHG_WDTCLR));
+ 	}
+-	uint8_t want = (uint8_t)(ilim_ma / 33), now = c9 & 0x7fu;
+-	if (kick && want && valid && (c6 & 0x0cu) == 0x0cu) {           /* 0x0c: the settings are not locked */
++	/* 1500 mA is for a charger. A computer's port gives 500, as Android asks of it; more may make the computer switch it off. */
++	uint8_t cable = 0;
++	bool strong = chg_byte_at(MUIC_ADDR, MUIC_STATUS2, &cable) && cable != 0xff && ((cable & 7u) == 2u || (cable & 7u) == 3u);
++	uint8_t want = strong ? (uint8_t)(ilim_ma / 33) : CHG_ILIM_LOW, now = c9 & 0x7fu;
++	if (kick && ilim_ma && valid && (c6 & 0x0cu) == 0x0cu) {           /* 0x0c: the settings are not locked */
+ 		uint8_t next = now;
+-		if (batt > -1000 && batt >= 430) {
++		if ((batt > -1000 && batt >= 430) || !strong) {
+ 			next = now > CHG_ILIM_LOW ? CHG_ILIM_LOW : now;
+ 		} else if (fit && batt > -1000 && batt < 410 && now < want) {
+ 			next = want;
+@@ -313,8 +324,8 @@ herolte_chg_poll(bool *external, bool *charging, bool *full, int *temp_dc)
+ 	*full = valid && state == 4u;
+ 	*temp_dc = batt;
+ 	if (logged++ % 20 == 0 || d0 != last_d0 || d1 != last_d1 || c0 != last_c0) {
+-		printf("HEROLTE CHG: input %u state %#x battery %u cnfg00 %#x cnfg02 %#x cnfg06 %#x cnfg09 %#x: %s, %s (battery %d tenths C, SoC %d C)\n",
+-		    (d0 >> 5) & 3u, state, (d1 >> 4) & 7u, c0, c2, c6, c9,
++		printf("HEROLTE CHG: input %u state %#x battery %u cnfg00 %#x cnfg02 %#x cnfg06 %#x cnfg09 %#x cable %#x: %s, %s (battery %d tenths C, SoC %d C)\n",
++		    (d0 >> 5) & 3u, state, (d1 >> 4) & 7u, c0, c2, c6, c9, cable,
+ 		    *charging ? "charging" : *full ? "full" : valid ? "a cable, not charging" : "no cable",
+ 		    !(c0 & CHG_WDTEN) ? "watchdog off" : cleared ? "watchdog cleared" : "watchdog NOT cleared", batt, soc);
+ 	}
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index e1eedc8..1e0f60f 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -3784,6 +3784,25 @@ herolte_power_down(int restart)
+  * Boot-arg herotwrp=SECONDS: after that long the phone restarts into recovery by itself, as Samsung's sec_reboot does
+  * for "reboot recovery", so that a test runs with nobody at the buttons. The log has its last flush first.
+  */
++static bool hg_twrp_set;                /* herotwrp is given: a test nobody watches */
++
++/*
++ * And a kernel that panics in such a test does not wait for its end, spinning hot with nobody there to press the buttons (the
++ * phone was gone for good on 29 December 2026, 16:45): it goes to recovery at once, its log written.
++ */
++void herolte_twrp_after_panic(void);
++void
++herolte_twrp_after_panic(void)
++{
++	if (hg_twrp_set && hp_pmu) {
++		hg_wr(hp_pmu, 0x808, 0x12345678);       /* INFORM2 */
++		hg_wr(hp_pmu, 0x80c, 0x12345674);       /* INFORM3: as below */
++		__asm__ volatile ("dsb sy" ::: "memory");
++		hg_wr(hp_pmu, 0x400, 1);                /* SWRESET */
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
++}
++
+ static void
+ hg_twrp_thread(void *arg, __unused wait_result_t wr)
+ {
+@@ -4153,7 +4172,7 @@ herolte_gpu_probe(void)
+ 	if (kernel_thread_start(hg_amp_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+-	if (PE_parse_boot_argn("herotwrp", &twrp, sizeof(twrp)) && twrp > 0 &&
++	if (PE_parse_boot_argn("herotwrp", &twrp, sizeof(twrp)) && twrp > 0 && (hg_twrp_set = true) &&
+ 	    kernel_thread_start(hg_twrp_thread, (void *)(uintptr_t)twrp, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/iokit/Kernel/arm/SweetPlatformExpert.cpp b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+index 39bb898..8a238c2 100644
+--- a/iokit/Kernel/arm/SweetPlatformExpert.cpp
++++ b/iokit/Kernel/arm/SweetPlatformExpert.cpp
+@@ -13,6 +13,7 @@
+ #include "sweet_syscfg.h"
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE) && !defined(ARM64_BOARD_CONFIG_STARLTE)
+ #define SWEET_S7 1
++extern "C" void herolte_twrp_after_panic(void);        /* bsd/dev/herolte_gpu.c */
+ extern "C" void herolte_log_flush_panic(void);         /* bsd/dev/herolte_log.c */
+ extern "C" void herolte_power_down(int restart);       /* bsd/dev/herolte_gpu.c */
+ #endif
+@@ -39,6 +40,7 @@ SweetPlatformExpert::haltRestart(unsigned int type)
+ {
+ 	if (type == kPEPanicDiagnosticsDone || type == kPEPanicRestartCPU || type == kPEPanicRestartCPUNoCallouts) {
+ 		herolte_log_flush_panic();
++		herolte_twrp_after_panic();             /* herotwrp=: comes back only without it */
+ 	}
+ 	if (type == kPEHaltCPU || type == kPERestartCPU) {
+ 		herolte_power_down(type == kPERestartCPU);
