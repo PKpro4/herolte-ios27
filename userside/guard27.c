@@ -9,12 +9,17 @@
  * In SpringBoard, only when /private/var/herolte/tour is there (test packages): the phone shows itself around, for a test
  * nobody watches. One step a line, SECONDS after SpringBoard's start and what to do: unlock, open BUNDLE, home, cc, uncc,
  * bright 0..100, buzz, sound N.
+ *
+ * In SpringBoard, always: a main thread that stands still for 20 s is said, with its callers, and one that has not moved for
+ * 120 s ends SpringBoard, which launchd starts again (twice a start of the phone at most): seen on 29 December 2026, a
+ * start whose screen stayed as it was, with nothing running. /private/var/herolte/no-restart: only say it.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -23,6 +28,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -152,6 +159,142 @@ replace(Class c, const char *selector, IMP with)
 	Method m = class_getClassMethod(c, sel_registerName(selector));
 
 	return m != NULL ? (void *)method_setImplementation(m, with) : NULL;
+}
+
+/* ---- SpringBoard's main thread ---- */
+
+#define STILL_SAID      20              /* seconds */
+#define STILL_ENDED     120
+#define RESTARTS        2
+#define RESTARTS_FILE   "/private/var/herolte/state/springboard-restarts"
+
+static mach_port_t main_thread;
+static uint64_t main_beat;              /* CLOCK_UPTIME_RAW, in seconds: the main queue's last turn */
+
+static uint64_t
+uptime(void)
+{
+	return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000000ull;
+}
+
+static void
+beat(void *context)
+{
+	(void)context;
+	__atomic_store_n(&main_beat, uptime(), __ATOMIC_RELAXED);
+}
+
+/* The main thread's callers. Nothing is called while it is held: it may have a lock that we would wait for. */
+static int
+main_callers(void **at, int room)
+{
+	arm_thread_state64_t state;
+	mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+	const uintptr_t address = 0xfffffffffull;       /* without a signature */
+	int n = 0;
+
+	if (thread_suspend(main_thread) != KERN_SUCCESS) {
+		return 0;
+	}
+	if (thread_get_state(main_thread, ARM_THREAD_STATE64, (thread_state_t)&state, &count) == KERN_SUCCESS) {
+		uintptr_t fp = (uintptr_t)arm_thread_state64_get_fp(state) & address;
+
+		at[n++] = (void *)((uintptr_t)arm_thread_state64_get_pc(state) & address);
+		at[n++] = (void *)((uintptr_t)arm_thread_state64_get_lr(state) & address);
+		while (n < room && fp != 0 && (fp & 7) == 0) {
+			uintptr_t frame[2];
+			vm_size_t got = 0;
+
+			if (vm_read_overwrite(mach_task_self(), fp, sizeof(frame), (vm_address_t)frame, &got) != KERN_SUCCESS ||
+			    got != sizeof(frame) || (frame[1] & address) == 0) {
+				break;
+			}
+			at[n++] = (void *)(frame[1] & address);
+			if ((frame[0] & address) <= fp) {
+				break;
+			}
+			fp = frame[0] & address;
+		}
+	}
+	thread_resume(main_thread);
+	return n;
+}
+
+/* How often it was ended since the phone started; one more is written down. */
+static int
+restarts_so_far(void)
+{
+	struct timeval boot = { 0 };
+	size_t size = sizeof(boot);
+	int name[2] = { CTL_KERN, KERN_BOOTTIME };
+	long long when = 0;
+	int n = 0;
+
+	(void)sysctl(name, 2, &boot, &size, NULL, 0);
+	FILE *f = fopen(RESTARTS_FILE, "r");
+	if (f != NULL) {
+		/* (the clock may be set after the start: the same start within two minutes) */
+		if (fscanf(f, "%lld %d", &when, &n) != 2 || llabs(when - (long long)boot.tv_sec) > 120) {
+			n = 0;
+		}
+		fclose(f);
+	}
+	f = fopen(RESTARTS_FILE, "w");
+	if (f == NULL) {
+		return RESTARTS;                        /* not to be counted: not ended either */
+	}
+	fprintf(f, "%lld %d\n", (long long)boot.tv_sec, n + 1);
+	fclose(f);
+	return n;
+}
+
+static void *
+watch(void *context)
+{
+	void *first[2] = { NULL, NULL };
+	unsigned said = 0;
+	bool moved = false;
+
+	(void)context;
+	for (;;) {
+		dispatch_async_f(dispatch_get_main_queue(), NULL, beat);
+		sleep(5);
+		const uint64_t still = uptime() - __atomic_load_n(&main_beat, __ATOMIC_RELAXED);
+		if (still < STILL_SAID) {
+			if (said) {
+				say("the main thread runs again");
+			}
+			said = 0;
+			moved = false;
+			continue;
+		}
+		void *at[32];
+		const int n = main_callers(at, 32);
+		if (n < 2) {
+			continue;
+		}
+		if (said == 0) {
+			first[0] = at[0];
+			first[1] = at[1];
+		} else if (first[0] != at[0] || first[1] != at[1]) {
+			moved = true;                   /* busy, not stuck */
+		}
+		if (said == 0 || said == 8) {
+			say("the main thread stands still for %llu s, at:", still);
+			say_callers(at, n);
+		}
+		said++;
+		if (still >= STILL_ENDED && !moved && access("/private/var/herolte/no-restart", F_OK) != 0) {
+			const int before = restarts_so_far();
+			if (before < RESTARTS) {
+				say("SpringBoard is started again (%d before)", before);
+				_exit(1);
+			}
+			say("still stuck after %d restarts: left as it is", before);
+			return NULL;
+		}
+	}
+	return NULL;
 }
 
 /* ---- the tour ---- */
@@ -286,6 +429,11 @@ guard_init(void)
 		pthread_t thread;
 
 		o_uncaught = objc_setUncaughtExceptionHandler(uncaught);
+		main_thread = mach_thread_self();       /* (dyld runs this on the main thread) */
+		main_beat = uptime();
+		if (pthread_create(&thread, NULL, watch, NULL) == 0) {
+			pthread_detach(thread);
+		}
 		if (f != NULL && pthread_create(&thread, NULL, tour, f) == 0) {
 			pthread_detach(thread);
 			say("the tour begins");
