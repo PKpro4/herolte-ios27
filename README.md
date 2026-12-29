@@ -1,0 +1,8 @@
+# iOS 27 kernel for the Galaxy S7 (herolte): build repository
+
+Builds the XNU kernel of the Galaxy S7 (SM-G930F, Exynos 8890) port. Only kernel source patches and the build workflow are here:
+no Apple firmware, no system image, no firmware blobs.
+
+`xnu/ios27` and the workflow come from [wardevsa/ios-a5xelte](https://github.com/wardevsa/ios-a5xelte) at commit `3dab6c6`. That work
+builds on [Scion-Project/scion-kernel](https://github.com/Scion-Project/scion-kernel), [Scion-Project/xnu](https://github.com/Scion-Project/xnu)
+and [Cypsix/s8plus-ios](https://github.com/Cypsix/s8plus-ios), which the workflow fetches at fixed commits. Each keeps its own licence.

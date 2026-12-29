@@ -1,0 +1,7 @@
+__pycache__/
+*.ipsw
+*.dmg
+*.img
+*.adt
+network.txt
+hakios-kernel
