@@ -1554,7 +1554,7 @@ index 0000000..0d5b248
 + */
 +
 +/* Frames from the network stack come on whatever thread sends them: into a queue, which the service thread empties. */
-+#define HW_TXQ          128u
++#define HW_TXQ          512u
 +struct hw_txq_frame {
 +	uint16_t length;
 +	uint8_t bytes[HAKIOS_NET_FRAME_MAX];

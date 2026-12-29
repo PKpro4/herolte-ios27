@@ -1,6 +1,6 @@
 diff -ru a/src/panfrost/compiler/midgard/compiler.h b/src/panfrost/compiler/midgard/compiler.h
---- a/src/panfrost/compiler/midgard/compiler.h	2026-12-29 13:15:37.784118552 +0100
-+++ b/src/panfrost/compiler/midgard/compiler.h	2026-12-29 13:15:37.784118552 +0100
+--- a/src/panfrost/compiler/midgard/compiler.h	2026-12-29 13:56:42.354797015 +0100
++++ b/src/panfrost/compiler/midgard/compiler.h	2026-12-29 13:56:42.354797015 +0100
 @@ -175,6 +175,12 @@
     unsigned bundle_id;
  } midgard_instruction;
@@ -51,9 +51,101 @@ diff -ru a/src/panfrost/compiler/midgard/compiler.h b/src/panfrost/compiler/midg
  void mir_invalidate_liveness(compiler_context *ctx);
  bool mir_is_live_after(compiler_context *ctx, const midgard_block *block,
                         const midgard_instruction *start, int src);
+diff -ru a/src/panfrost/compiler/midgard/midgard_compile.c b/src/panfrost/compiler/midgard/midgard_compile.c
+--- a/src/panfrost/compiler/midgard/midgard_compile.c	2026-12-29 13:56:42.354797015 +0100
++++ b/src/panfrost/compiler/midgard/midgard_compile.c	2026-12-29 13:56:42.354797015 +0100
+@@ -3114,45 +3114,62 @@
+ }
+ 
+ /* For each fragment writeout instruction, generate a writeout loop to
+- * associate with it */
++ * associate with it. The stores need not come in render target order (a shader
++ * may write target 0, then 2, then 1), so go by program order: the writeout
++ * that ends the shader is the last one executed, whatever its target. */
+ 
+ static void
+ mir_add_writeout_loops(compiler_context *ctx)
+ {
++   struct {
++      midgard_instruction *br;
++      unsigned rt, s;
++   } order[MIDGARD_NUM_RTS * MIDGARD_MAX_SAMPLE_ITER];
++   unsigned count = 0;
++
++   /* Until its loop is made, a writeout's target_block is the block that
++    * follows it, which grows in program order */
+    for (unsigned rt = 0; rt < ARRAY_SIZE(ctx->writeout_branch); ++rt) {
+       for (unsigned s = 0; s < MIDGARD_MAX_SAMPLE_ITER; ++s) {
+          midgard_instruction *br = ctx->writeout_branch[rt][s];
+          if (!br)
+             continue;
+ 
+-         unsigned popped = br->branch.target_block;
+-         mir_block_add_successor(mir_get_block(ctx, popped - 1),
+-                                 ctx->current_block);
+-         br->branch.target_block = emit_fragment_epilogue(ctx, rt, s);
+-         br->branch.target_type = TARGET_GOTO;
+-
+-         /* If we have more RTs, we'll need to restore back after our
+-          * loop terminates */
+-         midgard_instruction *next_br = NULL;
++         unsigned at = count++;
++         for (; at > 0 && order[at - 1].br->branch.target_block >
++                             br->branch.target_block;
++              --at)
++            order[at] = order[at - 1];
++
++         order[at].br = br;
++         order[at].rt = rt;
++         order[at].s = s;
++      }
++   }
+ 
+-         if ((s + 1) < MIDGARD_MAX_SAMPLE_ITER)
+-            next_br = ctx->writeout_branch[rt][s + 1];
++   for (unsigned i = 0; i < count; ++i) {
++      midgard_instruction *br = order[i].br;
+ 
+-         if (!next_br && (rt + 1) < ARRAY_SIZE(ctx->writeout_branch))
+-            next_br = ctx->writeout_branch[rt + 1][0];
++      unsigned popped = br->branch.target_block;
++      mir_block_add_successor(mir_get_block(ctx, popped - 1),
++                              ctx->current_block);
++      br->branch.target_block =
++         emit_fragment_epilogue(ctx, order[i].rt, order[i].s);
++      br->branch.target_type = TARGET_GOTO;
+ 
+-         if (next_br) {
+-            midgard_instruction uncond = v_branch(false, false);
+-            uncond.branch.target_block = popped;
+-            uncond.branch.target_type = TARGET_GOTO;
+-            emit_mir_instruction(ctx, &uncond);
+-            mir_block_add_successor(ctx->current_block,
+-                                    mir_get_block(ctx, popped));
+-            schedule_barrier(ctx);
+-         } else {
+-            /* We're last, so we can terminate here */
+-            br->last_writeout = true;
+-         }
++      if (i + 1 < count) {
++         /* We have more writeouts, so we'll need to restore back after our
++          * loop terminates */
++         midgard_instruction uncond = v_branch(false, false);
++         uncond.branch.target_block = popped;
++         uncond.branch.target_type = TARGET_GOTO;
++         emit_mir_instruction(ctx, &uncond);
++         mir_block_add_successor(ctx->current_block,
++                                 mir_get_block(ctx, popped));
++         schedule_barrier(ctx);
++      } else {
++         /* We're last, so we can terminate here */
++         br->last_writeout = true;
+       }
+    }
+ }
 diff -ru a/src/panfrost/compiler/midgard/midgard_liveness.c b/src/panfrost/compiler/midgard/midgard_liveness.c
---- a/src/panfrost/compiler/midgard/midgard_liveness.c	2026-12-29 13:15:37.784118552 +0100
-+++ b/src/panfrost/compiler/midgard/midgard_liveness.c	2026-12-29 13:15:37.784118552 +0100
+--- a/src/panfrost/compiler/midgard/midgard_liveness.c	2026-12-29 13:56:42.354797015 +0100
++++ b/src/panfrost/compiler/midgard/midgard_liveness.c	2026-12-29 13:56:42.354797015 +0100
 @@ -27,15 +27,6 @@
     live[node] &= ~mask;
  }
@@ -278,8 +370,8 @@ diff -ru a/src/panfrost/compiler/midgard/midgard_liveness.c b/src/panfrost/compi
  
     /* Check the rest of the block for liveness */
 diff -ru a/src/panfrost/compiler/midgard/midgard_opt_dce.c b/src/panfrost/compiler/midgard/midgard_opt_dce.c
---- a/src/panfrost/compiler/midgard/midgard_opt_dce.c	2026-12-29 13:15:37.784118552 +0100
-+++ b/src/panfrost/compiler/midgard/midgard_opt_dce.c	2026-12-29 13:15:37.784118552 +0100
+--- a/src/panfrost/compiler/midgard/midgard_opt_dce.c	2026-12-29 13:56:42.354797015 +0100
++++ b/src/panfrost/compiler/midgard/midgard_opt_dce.c	2026-12-29 13:56:42.354797015 +0100
 @@ -50,12 +50,13 @@
  
  static bool
@@ -335,8 +427,8 @@ diff -ru a/src/panfrost/compiler/midgard/midgard_opt_dce.c b/src/panfrost/compil
  }
  
 diff -ru a/src/panfrost/compiler/midgard/midgard_ra.c b/src/panfrost/compiler/midgard/midgard_ra.c
---- a/src/panfrost/compiler/midgard/midgard_ra.c	2026-12-29 13:15:37.784118552 +0100
-+++ b/src/panfrost/compiler/midgard/midgard_ra.c	2026-12-29 13:15:37.784118552 +0100
+--- a/src/panfrost/compiler/midgard/midgard_ra.c	2026-12-29 13:56:42.354797015 +0100
++++ b/src/panfrost/compiler/midgard/midgard_ra.c	2026-12-29 13:56:42.354797015 +0100
 @@ -10,6 +10,17 @@
  #include "midgard_ops.h"
  #include "midgard_quirks.h"
@@ -636,8 +728,8 @@ diff -ru a/src/panfrost/compiler/midgard/midgard_ra.c b/src/panfrost/compiler/mi
        }
  
 diff -ru a/src/panfrost/compiler/midgard/midgard_schedule.c b/src/panfrost/compiler/midgard/midgard_schedule.c
---- a/src/panfrost/compiler/midgard/midgard_schedule.c	2026-12-29 13:15:37.784118552 +0100
-+++ b/src/panfrost/compiler/midgard/midgard_schedule.c	2026-12-29 13:15:37.784118552 +0100
+--- a/src/panfrost/compiler/midgard/midgard_schedule.c	2026-12-29 13:56:42.354797015 +0100
++++ b/src/panfrost/compiler/midgard/midgard_schedule.c	2026-12-29 13:56:42.354797015 +0100
 @@ -81,8 +81,27 @@
  
  static void
@@ -811,8 +903,8 @@ diff -ru a/src/panfrost/compiler/midgard/midgard_schedule.c b/src/panfrost/compi
 +   free(liveness);
  }
 diff -ru a/src/panfrost/compiler/midgard/mir_promote_uniforms.c b/src/panfrost/compiler/midgard/mir_promote_uniforms.c
---- a/src/panfrost/compiler/midgard/mir_promote_uniforms.c	2026-12-29 13:15:37.784118552 +0100
-+++ b/src/panfrost/compiler/midgard/mir_promote_uniforms.c	2026-12-29 13:15:37.794118546 +0100
+--- a/src/panfrost/compiler/midgard/mir_promote_uniforms.c	2026-12-29 13:56:42.354797015 +0100
++++ b/src/panfrost/compiler/midgard/mir_promote_uniforms.c	2026-12-29 13:56:42.354797015 +0100
 @@ -158,38 +158,28 @@
  }
  
