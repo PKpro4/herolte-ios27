@@ -2227,6 +2227,92 @@ index 1f73339..6ca52ea 100644
     if (!f)
        return false;
     struct mm_cache_header h;
+diff --git a/native-metal/src/queue/submit.c b/native-metal/src/queue/submit.c
+index 393ce61..83899b0 100644
+--- a/native-metal/src/queue/submit.c
++++ b/native-metal/src/queue/submit.c
+@@ -193,6 +193,72 @@ mo_submit_pass(NmbCommandBuffer *cb, struct mm_gpu *gpu, unsigned i, uint64_t *s
+    return true;
+ }
+ 
++/* MM_SHOT_S=N (tests, off by default): every N seconds the render server's finished display surface is written to
++ * /private/var/herolte/state/shot-NN.raw, 40 at most, so a phone nobody looks at can be checked over the cable. The
++ * display's is the IOSurface of MM_SHOT_BYTES (default 4112384: 750x1334, rows of 3072 bytes) the last pass drew into. */
++static void
++mo_shot(NmbCommandBuffer *cb, struct mm_gpu *gpu, unsigned first, unsigned end)
++{
++   static int every = -1;
++   static uint64_t wanted, next;
++   static unsigned taken;
++   static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++   if (every == 0 || first >= end)
++      return;
++   pthread_mutex_lock(&lock);
++   if (every < 0) {
++      const char *v = getenv("MM_SHOT_S"), *n = getenv("MM_SHOT_BYTES");
++      every = v ? atoi(v) : 0;
++      wanted = n ? strtoull(n, NULL, 0) : 4112384;
++#ifdef __APPLE__
++      if (strcmp(getprogname(), "backboardd"))
++         every = 0;
++#endif
++      if (every < 0)
++         every = 0;
++   }
++   const uint64_t now = mo_now_ns();
++   if (!every || taken >= 40 || now < next) {
++      pthread_mutex_unlock(&lock);
++      return;
++   }
++   const struct mm_range *ranges;
++   bool all = false;
++   const unsigned n = mm_pass_uses(cb->passes[end - 1].pass, &ranges, &all);
++   NmbDevice *d = cb->queue->device;
++   void *copy = NULL;
++   pthread_mutex_lock(&d->imports_lock);
++   for (NmbBuffer *b = d->imports_head; b && !copy && !all; b = b->imp_next) {
++      if (!b->is_iosurface || b->length != wanted || !b->bo.cpu || b->bo.size < wanted)
++         continue;
++      for (unsigned i = 0; i < n; i++) {
++         if (!ranges[i].written || ranges[i].gpu < b->bo.gpu || ranges[i].gpu >= b->bo.gpu + b->bo.size)
++            continue;
++         const struct mm_range whole = {.gpu = b->bo.gpu, .size = b->bo.size, .written = true};
++         if (gpu->sync_by_caller && gpu->ops->sync)
++            gpu->ops->sync(gpu->impl, &whole, 1);
++         if ((copy = malloc(wanted)))
++            memcpy(copy, b->bo.cpu, wanted);
++         break;
++      }
++   }
++   pthread_mutex_unlock(&d->imports_lock);
++   if (copy) {
++      char path[80];
++      snprintf(path, sizeof(path), "/private/var/herolte/state/shot-%02u.raw", taken);
++      FILE *f = fopen(path, "wb");
++      const bool ok = f && fwrite(copy, 1, wanted, f) == wanted;
++      if (f)
++         fclose(f);
++      mm_log(MM_DRIVER ": shot %u: command buffer %llu%s", taken, (unsigned long long)cb->ticket,
++             ok ? "" : ", not written");
++      taken++;
++      next = now + (uint64_t)every * 1000000000ull;
++      free(copy);
++   }
++   pthread_mutex_unlock(&lock);
++}
++
+ /* Waits once for a segment `[first, end)` whose passes chained in the kernel's queue, then syncs written ranges,
+  * updates XR shadows, and checks every submitted pass's job headers for faults. */
+ uint64_t
+@@ -209,6 +275,8 @@ mo_retire_passes(NmbCommandBuffer *cb, struct mm_gpu *gpu, bool fake, unsigned f
+    }
+    if (has_seqno && waited == 0 && status == 4)
+       mo_sync_segment(cb, gpu, first, end, true);
++   if (has_seqno && waited == 0 && status == 4)
++      mo_shot(cb, gpu, first, end);
+    for (unsigned i = first; i < end; i++) {
+       mo_pass_changed(&cb->passes[i], i, cb, true);
+       if (has_seqno && waited == 0 && status == 4)
 diff --git a/native-metal/src/queue/threads.c b/native-metal/src/queue/threads.c
 index 6b1e4c5..96db70c 100644
 --- a/native-metal/src/queue/threads.c
