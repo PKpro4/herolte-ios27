@@ -1,6 +1,6 @@
 diff -ru a/src/panfrost/compiler/midgard/compiler.h b/src/panfrost/compiler/midgard/compiler.h
---- a/src/panfrost/compiler/midgard/compiler.h	2026-12-29 13:11:08.104183249 +0100
-+++ b/src/panfrost/compiler/midgard/compiler.h	2026-12-29 13:11:08.114183247 +0100
+--- a/src/panfrost/compiler/midgard/compiler.h	2026-12-29 13:15:37.784118552 +0100
++++ b/src/panfrost/compiler/midgard/compiler.h	2026-12-29 13:15:37.784118552 +0100
 @@ -175,6 +175,12 @@
     unsigned bundle_id;
  } midgard_instruction;
@@ -52,8 +52,8 @@ diff -ru a/src/panfrost/compiler/midgard/compiler.h b/src/panfrost/compiler/midg
  bool mir_is_live_after(compiler_context *ctx, const midgard_block *block,
                         const midgard_instruction *start, int src);
 diff -ru a/src/panfrost/compiler/midgard/midgard_liveness.c b/src/panfrost/compiler/midgard/midgard_liveness.c
---- a/src/panfrost/compiler/midgard/midgard_liveness.c	2026-12-29 13:11:08.104183249 +0100
-+++ b/src/panfrost/compiler/midgard/midgard_liveness.c	2026-12-29 13:11:08.114183247 +0100
+--- a/src/panfrost/compiler/midgard/midgard_liveness.c	2026-12-29 13:15:37.784118552 +0100
++++ b/src/panfrost/compiler/midgard/midgard_liveness.c	2026-12-29 13:15:37.784118552 +0100
 @@ -27,15 +27,6 @@
     live[node] &= ~mask;
  }
@@ -278,8 +278,8 @@ diff -ru a/src/panfrost/compiler/midgard/midgard_liveness.c b/src/panfrost/compi
  
     /* Check the rest of the block for liveness */
 diff -ru a/src/panfrost/compiler/midgard/midgard_opt_dce.c b/src/panfrost/compiler/midgard/midgard_opt_dce.c
---- a/src/panfrost/compiler/midgard/midgard_opt_dce.c	2026-12-29 13:11:08.104183249 +0100
-+++ b/src/panfrost/compiler/midgard/midgard_opt_dce.c	2026-12-29 13:11:08.114183247 +0100
+--- a/src/panfrost/compiler/midgard/midgard_opt_dce.c	2026-12-29 13:15:37.784118552 +0100
++++ b/src/panfrost/compiler/midgard/midgard_opt_dce.c	2026-12-29 13:15:37.784118552 +0100
 @@ -50,12 +50,13 @@
  
  static bool
@@ -335,8 +335,8 @@ diff -ru a/src/panfrost/compiler/midgard/midgard_opt_dce.c b/src/panfrost/compil
  }
  
 diff -ru a/src/panfrost/compiler/midgard/midgard_ra.c b/src/panfrost/compiler/midgard/midgard_ra.c
---- a/src/panfrost/compiler/midgard/midgard_ra.c	2026-12-29 13:11:08.104183249 +0100
-+++ b/src/panfrost/compiler/midgard/midgard_ra.c	2026-12-29 13:11:08.124183245 +0100
+--- a/src/panfrost/compiler/midgard/midgard_ra.c	2026-12-29 13:15:37.784118552 +0100
++++ b/src/panfrost/compiler/midgard/midgard_ra.c	2026-12-29 13:15:37.784118552 +0100
 @@ -10,6 +10,17 @@
  #include "midgard_ops.h"
  #include "midgard_quirks.h"
@@ -588,7 +588,19 @@ diff -ru a/src/panfrost/compiler/midgard/midgard_ra.c b/src/panfrost/compiler/mi
  }
  
  static bool
-@@ -1489,6 +1560,7 @@
+@@ -1313,7 +1384,10 @@
+                /* In the same bundle, reads of the destination
+                 * of the spilt instruction need to be direct */
+                midgard_instruction *it = ins;
+-               while ((it = list_first_entry(&it->link, midgard_instruction,
++               /* (the list is a ring: at the end of the block comes its head,
++                * which is no instruction) */
++               while (it->link.next != &block->instructions &&
++                      (it = list_first_entry(&it->link, midgard_instruction,
+                                              link)) &&
+                       (it->bundle_id == bundle)) {
+ 
+@@ -1489,6 +1563,7 @@
     struct lcra_state *l = NULL;
     bool spilled = false;
     int iter_count = 1000; /* max iterations */
@@ -596,7 +608,7 @@ diff -ru a/src/panfrost/compiler/midgard/midgard_ra.c b/src/panfrost/compiler/mi
  
     /* Number of 128-bit slots in memory we've spilled into */
     unsigned spill_count = DIV_ROUND_UP(ctx->info->tls_size, 16);
-@@ -1510,6 +1582,26 @@
+@@ -1510,6 +1585,26 @@
              return;
           } else {
              mir_spill_register(ctx, spill_node, l->spill_class, &spill_count);
@@ -624,8 +636,8 @@ diff -ru a/src/panfrost/compiler/midgard/midgard_ra.c b/src/panfrost/compiler/mi
        }
  
 diff -ru a/src/panfrost/compiler/midgard/midgard_schedule.c b/src/panfrost/compiler/midgard/midgard_schedule.c
---- a/src/panfrost/compiler/midgard/midgard_schedule.c	2026-12-29 13:11:08.104183249 +0100
-+++ b/src/panfrost/compiler/midgard/midgard_schedule.c	2026-12-29 13:11:08.124183245 +0100
+--- a/src/panfrost/compiler/midgard/midgard_schedule.c	2026-12-29 13:15:37.784118552 +0100
++++ b/src/panfrost/compiler/midgard/midgard_schedule.c	2026-12-29 13:15:37.784118552 +0100
 @@ -81,8 +81,27 @@
  
  static void
@@ -799,8 +811,8 @@ diff -ru a/src/panfrost/compiler/midgard/midgard_schedule.c b/src/panfrost/compi
 +   free(liveness);
  }
 diff -ru a/src/panfrost/compiler/midgard/mir_promote_uniforms.c b/src/panfrost/compiler/midgard/mir_promote_uniforms.c
---- a/src/panfrost/compiler/midgard/mir_promote_uniforms.c	2026-12-29 13:11:08.114183247 +0100
-+++ b/src/panfrost/compiler/midgard/mir_promote_uniforms.c	2026-12-29 13:11:08.124183245 +0100
+--- a/src/panfrost/compiler/midgard/mir_promote_uniforms.c	2026-12-29 13:15:37.784118552 +0100
++++ b/src/panfrost/compiler/midgard/mir_promote_uniforms.c	2026-12-29 13:15:37.794118546 +0100
 @@ -158,38 +158,28 @@
  }
  
