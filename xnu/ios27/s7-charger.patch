@@ -1,0 +1,162 @@
+diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
+index 4452ea9..bee8523 100644
+--- a/bsd/dev/herolte_battery.c
++++ b/bsd/dev/herolte_battery.c
+@@ -207,6 +207,123 @@ fg_bus_setup(void)
+ 	return ok;
+ }
+ 
++/*
++ * The MAX77854's charger (Linux drivers/battery_v2/max77854_charger.c), registers 0xb0-0xc6 of its own slave 0x69 on this
++ * bus. The bootloader leaves two things that Android's driver looks after: the charger's watchdog (CHG_CNFG_00 WDTEN), which
++ * ends charging some 80 s after nobody clears it (CHG_CNFG_06 WDTCLR), and an input limit of 500 mA (CHG_CNFG_09), less than
++ * the phone uses with its screen on. So every poll (30 s) clears the watchdog and gives the input limit Android sets on the
++ * same cable, 1500 mA; the chip lowers its draw by itself where the supply's voltage gives way. The charge current and
++ * voltage stay the bootloader's. The battery's temperature decides (TEMP of the gauge): from 0 to 45 C the watchdog is
++ * cleared, over 43 C the input goes back to 500 mA, and outside, or if this kernel stops, the watchdog ends charging.
++ * Read: DETAILS_00 0xb3 (CHGIN_DTLS bits 6:5, 3 = input valid), DETAILS_01 0xb4 (CHG_DTLS bits 3:0: 0-3 charging, 4 done).
++ * Boot-args herochgwdt=0: read only; herochgma=N: the input limit (0: the bootloader's; at most 2000).
++ */
++#define CHG_ADDR        0x69u
++#define CHG_DETAILS_00  0xb3
++#define CHG_DETAILS_01  0xb4
++#define CHG_CNFG_00     0xb7
++#define CHG_CNFG_02     0xb9
++#define CHG_CNFG_06     0xbd
++#define CHG_CNFG_09     0xc0
++#define CHG_WDTEN       0x10u
++#define CHG_WDTCLR      0x01u
++#define CHG_ILIM_LOW    0x0fu           /* 500 mA in steps of 33.3 */
++#define CHG_SOC_MAX_C   85
++
++static bool
++chg_byte(uint8_t reg, uint8_t *value)
++{
++	bool ok = false;
++	for (unsigned attempt = 0; attempt < 3 && !ok; attempt++) {
++		lck_mtx_lock(&fg_bus_mtx);
++		fg_addr = CHG_ADDR;
++		ok = fg_message(false, &reg, 1, false) && fg_message(true, value, 1, true);
++		fg_addr = FG_ADDR;
++		lck_mtx_unlock(&fg_bus_mtx);
++		if (!ok) {
++			delay(500);
++		}
++	}
++	return ok;
++}
++
++static bool
++chg_write(uint8_t reg, uint8_t value)
++{
++	uint8_t b[2] = { reg, value };
++	lck_mtx_lock(&fg_bus_mtx);
++	fg_addr = CHG_ADDR;
++	bool ok = fg_message(false, b, 2, true);
++	fg_addr = FG_ADDR;
++	lck_mtx_unlock(&fg_bus_mtx);
++	return ok;
++}
++
++/* From SweetBattery's poll, after herolte_fg_read(). -1: no charger answered, nothing written. */
++int herolte_chg_poll(bool *external, bool *charging, bool *full, int *temp_dc);
++int
++herolte_chg_poll(bool *external, bool *charging, bool *full, int *temp_dc)
++{
++	extern volatile int herolte_fg_temp_dc, herolte_soc_temp_c;     /* bsd/dev/herolte_gpu.c */
++	static int kick = -1, ilim_ma = 1500;
++	static unsigned polls, logged, bad;
++	static uint8_t last_d0 = 0xff, last_d1 = 0xff, last_c0 = 0xff;
++	uint8_t d0, d1, c0, c2, c6, c9;
++
++	if (kick < 0) {
++		kick = 1;
++		PE_parse_boot_argn("herochgwdt", &kick, sizeof(kick));
++		PE_parse_boot_argn("herochgma", &ilim_ma, sizeof(ilim_ma));
++		ilim_ma = ilim_ma > 2000 ? 2000 : ilim_ma < 500 ? 0 : ilim_ma;
++	}
++	if (!fg_i2c || !chg_byte(CHG_DETAILS_00, &d0) || !chg_byte(CHG_DETAILS_01, &d1) || !chg_byte(CHG_CNFG_00, &c0) ||
++	    !chg_byte(CHG_CNFG_02, &c2) || !chg_byte(CHG_CNFG_06, &c6) || !chg_byte(CHG_CNFG_09, &c9)) {
++		return -1;
++	}
++	if (d0 == 0xff && d1 == 0xff && c0 == 0xff && c6 == 0xff) {
++		if (bad++ < 3) {
++			printf("HEROLTE CHG: every register reads 0xff: not the charger, nothing written\n");
++		}
++		return -1;
++	}
++	int batt = herolte_fg_temp_dc, soc = herolte_soc_temp_c;
++	/* not read yet: the first minutes only */
++	bool fit = (batt > -1000 ? batt > 0 && batt < 450 : polls < 5) && soc < CHG_SOC_MAX_C;
++	bool valid = ((d0 >> 5) & 3u) == 3u, cleared = false;
++	polls++;
++	if (kick && fit && (c0 & CHG_WDTEN)) {
++		cleared = chg_write(CHG_CNFG_06, (uint8_t)(c6 | CHG_WDTCLR));
++	}
++	uint8_t want = (uint8_t)(ilim_ma / 33), now = c9 & 0x7fu;
++	if (kick && want && valid && (c6 & 0x0cu) == 0x0cu) {           /* 0x0c: the settings are not locked */
++		uint8_t next = now;
++		if (batt > -1000 && batt >= 430) {
++			next = now > CHG_ILIM_LOW ? CHG_ILIM_LOW : now;
++		} else if (fit && batt > -1000 && batt < 410 && now < want) {
++			next = want;
++		}
++		if (next != now && chg_write(CHG_CNFG_09, (uint8_t)((c9 & 0x80u) | next)) && chg_byte(CHG_CNFG_09, &c9)) {
++			printf("HEROLTE CHG: input limit %u -> %u mA (battery %d tenths C)\n", now * 100u / 3u,
++			    (c9 & 0x7fu) * 100u / 3u, batt);
++		}
++	}
++	unsigned state = d1 & 0x0fu;
++	*external = valid;
++	*charging = valid && state <= 3u;
++	*full = valid && state == 4u;
++	*temp_dc = batt;
++	if (logged++ % 20 == 0 || d0 != last_d0 || d1 != last_d1 || c0 != last_c0) {
++		printf("HEROLTE CHG: input %u state %#x battery %u cnfg00 %#x cnfg02 %#x cnfg06 %#x cnfg09 %#x: %s, %s (battery %d tenths C, SoC %d C)\n",
++		    (d0 >> 5) & 3u, state, (d1 >> 4) & 7u, c0, c2, c6, c9,
++		    *charging ? "charging" : *full ? "full" : valid ? "a cable, not charging" : "no cable",
++		    !(c0 & CHG_WDTEN) ? "watchdog off" : cleared ? "watchdog cleared" : "watchdog NOT cleared", batt, soc);
++	}
++	last_d0 = d0;
++	last_d1 = d1;
++	last_c0 = c0;
++	return 0;
++}
++
+ int
+ herolte_fg_init(void)
+ {
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index cfc4c71..24a25ff 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -15,6 +15,9 @@
+ #if defined(ARM64_BOARD_CONFIG_HEROLTE)
+ /* bsd/dev/herolte_battery.c: MAX77854 fuel gauge, read-only. */
+ extern "C" int herolte_fg_init(void);
++#if !defined(ARM64_BOARD_CONFIG_STARLTE)
++extern "C" int herolte_chg_poll(bool *external, bool *charging, bool *full, int *temp_dc);
++#endif
+ extern "C" int herolte_fg_read(unsigned *percent, unsigned *mv, int *ma,
+     unsigned *rem_mah, unsigned *full_mah);
+ #if defined(ARM64_BOARD_CONFIG_STARLTE)
+@@ -331,6 +334,19 @@ SweetBattery::poll(void)
+ 		publish(100, 4200, 0, true, true, false, true, false, false);
+ 		return;
+ 	}
++#if !defined(ARM64_BOARD_CONFIG_STARLTE)
++	/* the Galaxy S7's charger, kept going and asked (bsd/dev/herolte_battery.c) */
++	bool cable = false, active = false, done = false;
++	int tenths = -10000;
++	if (herolte_chg_poll(&cable, &active, &done, &tenths) == 0) {
++		if (tenths > -1000) {
++			fTempCenti = tenths * 10;
++			fTempMeasured = true;
++		}
++		publish(percent, mv, ma, cable, cable, active, cable && (done || percent >= 100), true, true);
++		return;
++	}
++#endif
+ 	/* No charger driver: the gauge's charge current marks a cable. */
+ 	bool charging = ma > 20;
+ #if defined(ARM64_BOARD_CONFIG_STARLTE)
