@@ -1,0 +1,54 @@
+name: userside-ios27
+
+# The Galaxy S7's camera, flashlight and Bluetooth user-space pieces for iOS 27: userside/build-userside.sh. Source only;
+# nothing of Apple's is in the repository or in the artifact.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "userside/**"
+      - ".github/workflows/userside-ios27.yml"
+
+concurrency:
+  group: userside-ios27-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  SCION_SHA: 7b94c04742d4840dfd1a96e9dd32eb08466180ce
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sources
+        run: |
+          git init -q scion
+          git -C scion fetch -q --depth 1 https://github.com/Scion-Project/scion-kernel.git "$SCION_SHA"
+          git -C scion checkout -q FETCH_HEAD
+          test "$(git -C scion rev-parse HEAD)" = "$SCION_SHA"
+
+      - name: Build
+        run: |
+          set -o pipefail
+          XC=$(ls -d /Applications/Xcode_16.4*.app 2>/dev/null | sort -V | tail -1)
+          [ -z "$XC" ] || export DEVELOPER_DIR="$XC/Contents/Developer"
+          bash userside/build-userside.sh scion out 2>&1 | tee build.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: userside-ios27-${{ matrix.runner }}
+          path: |
+            out
+            build.log
+          if-no-files-found: warn

@@ -6,3 +6,6 @@ no Apple firmware, no system image, no firmware blobs.
 `xnu/ios27` and the workflow come from [wardevsa/ios-a5xelte](https://github.com/wardevsa/ios-a5xelte) at commit `3dab6c6`. That work
 builds on [Scion-Project/scion-kernel](https://github.com/Scion-Project/scion-kernel), [Scion-Project/xnu](https://github.com/Scion-Project/xnu)
 and [Cypsix/s8plus-ios](https://github.com/Cypsix/s8plus-ios), which the workflow fetches at fixed commits. Each keeps its own licence.
+
+`userside` holds the source of the phone's camera, flashlight and Bluetooth libraries for iOS 27; its workflow fetches Scion's camera
+sources at a fixed commit. Nothing here has been run on a phone yet.

@@ -1,0 +1,18 @@
+diff --git a/bsd/dev/herolte_extras.c b/bsd/dev/herolte_extras.c
+index 0fda951..095641d 100644
+--- a/bsd/dev/herolte_extras.c
++++ b/bsd/dev/herolte_extras.c
+@@ -609,6 +609,13 @@ torch_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unuse
+ static int
+ torch_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
+ {
++	/*
++	 * The last close (devfs calls this only then): the program that held the light is done or has died. Off. A writer must
++	 * keep the file open for as long as the light is to stay on.
++	 */
++	if (torch_level != 0 || torch_unsure) {
++		(void)torch_set(0);
++	}
+ 	return 0;
+ }
+ 
