@@ -80,6 +80,126 @@ t = t.replace(old, """		if (n < 0 && s->as == BT_VSC_APPLE_FAMILY && s->n >= 1) 
 			return false;
 		}
 		bt_host_took(""")
+# iOS 27 takes the donor's Bluetooth 5 controller for granted: it scans with 0x2041 and 0x2042 and connects with 0x2043, asks its
+# copy of the Supported Commands first, and gives up on its own when they are not there ("Could not start a LE scan STATUS 628").
+# The BCM4359 is a 4.2 controller, with the legacy commands alone. So they are said to be there, sent as the legacy ones, and
+# the legacy reports come up as the extended reports of legacy advertising, which bluetoothd's mask asks for (Core
+# Specification, Vol 4 Part E, 7.7.65.2, 7.7.65.13, 7.8.12, 7.8.66).
+def once(a, b):
+    global t
+    assert t.count(a) == 1, 'hakios.bt_host.h has changed: ' + a[:60]
+    t = t.replace(a, b)
+once("""/* a whole command of the client's: what goes to the controller""", """/* LE commands of the legacy group and none of the extended one, as its Supported Commands say */
+static inline bool
+bt_host_legacy_only(const struct bt_host *h)
+{
+	return (h->commands[26] & 0x0C) == 0x0C && (h->commands[37] & 0x60) == 0;
+}
+
+/* LE Extended Create Connection (0x2043) as LE Create Connection (0x200D): its LE 1M entry, the first; 0: it has none */
+static inline uint8_t
+bt_host_connect(const uint8_t *p, uint8_t n, uint8_t *out)
+{
+	unsigned phys = 0;
+
+	for (unsigned bit = 0; bit < 8; bit++) {
+		phys += (p[n >= 10 ? 9 : 0] >> bit) & 1u;
+	}
+	if (n < 26 || n != 10 + 16 * phys || (p[9] & 0x01) == 0) {
+		return 0;
+	}
+	memcpy(out, p + 10, 4);                 /* scan interval and window */
+	out[4] = p[0];                          /* the filter policy */
+	memcpy(out + 5, p + 2, 7);              /* the peer's address type and address */
+	out[12] = p[1];                         /* the own address type */
+	memcpy(out + 13, p + 14, 12);           /* the connection's intervals, latency, timeout, event lengths */
+	return 25;
+}
+
+/* LE Advertising Report as LE Extended Advertising Report; its length, 0: not of that shape */
+static inline size_t
+bt_host_report(const uint8_t *e, size_t len, uint8_t *out)
+{
+	static const uint8_t types[] = { 0x13, 0x15, 0x12, 0x10, 0x1B };        /* ADV_IND, _DIRECT_, _SCAN_, _NONCONN_, SCAN_RSP */
+	size_t at = 5, to = 5;
+
+	if (len < 5 || e[2] != len - 3 || e[4] == 0) {
+		return 0;
+	}
+	for (unsigned i = 0; i < e[4]; i++) {
+		const uint8_t *r = e + at;
+		uint8_t data = 0;
+
+		if (at + 10 > len || (data = r[8]) > 31 || at + 10 + data > len || r[0] >= sizeof(types) || to + 24 + data > 3 + 255) {
+			return 0;
+		}
+		memset(out + to, 0, 24);
+		out[to] = types[r[0]];
+		memcpy(out + to + 2, r + 1, 7);         /* the address type and the address */
+		out[to + 9] = 0x01;                     /* on LE 1M */
+		out[to + 11] = 0xFF;                    /* no set */
+		out[to + 12] = 0x7F;                    /* no transmit power */
+		out[to + 13] = r[9 + data];             /* the signal's strength */
+		out[to + 23] = data;
+		memcpy(out + to + 24, r + 9, data);
+		to += 24u + data;
+		at += 10u + data;
+	}
+	out[0] = 0x04;
+	out[1] = 0x3E;
+	out[2] = (uint8_t)(to - 3);
+	out[3] = 0x0D;
+	out[4] = e[4];
+	return to;
+}
+
+/* a whole command of the client's: what goes to the controller""")
+once("""	uint8_t n = c[3], q[BT_SCAN_CMD_MAX], qn = 0;
+""", """	uint8_t n = c[3], q[25], qn = 0;
+""")
+once("""	if ((op == BT_OP_APPLE_SCAN_PARAMS || op == BT_OP_APPLE_SCAN_ENABLE) && bt_scan_read(op, p, n, &scan)) {
+""", """	if (op == BT_HCI_LE_EVENT_MASK && n == 8 && bt_host_legacy_only(h) && (p[1] & 0x10) != 0) {
+		memcpy(q, p, 8);
+		q[0] |= 0x02;                   /* the reports this controller has, for the ones that are asked for */
+		p = q;
+	}
+	if (op == 0x2043 && bt_host_legacy_only(h) && (qn = bt_host_connect(p, n, q)) != 0) {
+		bt_host_note(h, BT_DID_TRANSLATED, op, -1, BT_ST_OK, 0x200D, "a connection, for a controller without the extended commands");
+		to = 0x200D;
+		p = q;
+		n = qn;
+	}
+	if ((op == BT_OP_APPLE_SCAN_PARAMS || op == BT_OP_APPLE_SCAN_ENABLE ||
+	    ((op == BT_OP_EXT_SCAN_PARAMS || op == BT_OP_EXT_SCAN_ENABLE) && bt_host_legacy_only(h))) && bt_scan_read(op, p, n, &scan)) {
+""")
+once("""		uint16_t as = bt_scan_write(&scan, bt_host_family(h), q, &qn);
+""", """		uint16_t as = bt_scan_write(&scan, bt_host_legacy_only(h) ? BT_FAMILY_LEGACY : bt_host_family(h), q, &qn);
+""")
+once("""			bt_host_note(h, BT_DID_TRANSLATED, op, -1, BT_ST_OK, as, "Apple's form of an LE scan command");
+""", """			bt_host_note(h, BT_DID_TRANSLATED, op, -1, BT_ST_OK, as,
+			    bt_scan_is(op) && op >> 10 == 8 ? "for a controller without it" : "Apple's form of an LE scan command");
+""")
+once("""	if (!complete && !status_event) {
+		return len;
+	}
+""", """	if (!complete && !status_event) {
+		size_t n = 0;
+
+		if (e[1] == 0x3E && len >= 5 && e[3] == 0x02 && h->le_ext_reports && bt_host_legacy_only(h)) {
+			n = bt_host_report(e, len, out);
+			if (n == 0) {
+				memcpy(out, e, len);
+			}
+		}
+		return n != 0 ? n : len;
+	}
+""")
+once("""				bt_host_learn(h, op, e + 7, 64);
+""", """				bt_host_learn(h, op, e + 7, 64);
+				if (bt_host_legacy_only(h)) {
+					out[7 + 37] |= 0xE0;    /* 0x2041, 0x2042, 0x2043: translated here */
+				}
+""")
 host.write_text(t)
 lst.write_text('\n'.join(out) + '\n')
 stage = scion / 'xnu/stage/90_s7.sh'
