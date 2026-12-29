@@ -45,7 +45,13 @@ jobs:
 
       - name: Tools
         run: |
-          brew install jq gum bash cmake ninja
+          # Homebrew has no ready-made packages for this image and builds each from source (50 minutes): what is there is used
+          for x in jq cmake ninja; do command -v $x || HOMEBREW_NO_AUTO_UPDATE=1 brew install $x; done
+          test -x /usr/local/bin/bash || HOMEBREW_NO_AUTO_UPDATE=1 brew install bash
+          curl -fsSL --retry 3 -o /tmp/gum.tgz https://github.com/charmbracelet/gum/releases/download/v2.0.2/gum_2.0.2_Darwin_x86_64.tar.gz
+          echo "5374966c7c7199ea879fcaa525ddc6d447a098d3d35496e430a9a1ef38d30485  /tmp/gum.tgz" | shasum -a 256 -c -
+          mkdir -p /tmp/gum && tar xzf /tmp/gum.tgz -C /tmp/gum && sudo install -m 755 "$(find /tmp/gum -type f -name gum | head -1)" /usr/local/bin/gum
+          gum --version; bash --version | head -1
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
           XC=$(ls -d /Applications/Xcode_26.1*.app 2>/dev/null | sort -V | tail -1)
