@@ -675,6 +675,7 @@ tour(void *context)
  * them: they get the 3 minutes too, or a program was ended while it still answered the first of these (seen after that).
  */
 #define WIDGET_TIME_AT  0x1a82d4u
+#define WIDGET_TIME_AT2 0x1a87b8u       /* the same once more, inside DefaultWatchdogTimeoutProvider: the one chronod's sessions ask */
 
 static void
 widgets_have_time(void)
@@ -703,6 +704,30 @@ widgets_have_time(void)
 		0x1e612800,     /*    fadd d0, d0, d1 */
 		0xd65f03c0,     /*    ret */
 	};
+	/* the second: its argument in x0, its answer an optional Double in x0 and w1 */
+	static const uint32_t was2[] = { 0xf9400008, 0x39402009, 0x7100053f, 0x5400012d, 0x7100093f, 0x54000240, 0x71000d3f, 0x54000281,
+		0x9e620100, 0x1e649001, 0x1e610800, 0x14000013, 0x9e620100, 0x1e629001, 0x1e612801, 0x1e649002, 0x1e626821, 0x1e622800,
+		0x1e669002, 0x1e626800, 0x7100013f, 0x1e600c20, 0x14000008, 0x9e620100, 0x1e67d001, 0x1e610800, 0x14000004,
+		0x90000429, 0x913a0129, 0xfc687920, 0x9e660000, 0x52800001, 0xd65f03c0 };
+	static const uint32_t now2[] = {
+		0xf9400008,     /* ldr x8, [x0] */
+		0x39402009,     /* ldrb w9, [x0, #8] */
+		0x71000d3f,     /* cmp w9, #3 */
+		0x540000a8,     /* b.hi 1f */
+		0x9e620100,     /* scvtf d0, x8 */
+		0x1e67d001,     /* fmov d1, #30.0 */
+		0x1e610800,     /* fmul d0, d0, d1 */
+		0x14000004,     /* b 2f */
+		0x90000429,     /* 1: adrp x9, the table */
+		0x913a0129,     /*    add x9, x9, #0xe80 */
+		0xfc687920,     /*    ldr d0, [x9, x8, lsl #3] */
+		0x52801689,     /* 2: mov w9, #180 */
+		0x1e620121,     /*    scvtf d1, w9 */
+		0x1e612800,     /*    fadd d0, d0, d1 */
+		0x9e660000,     /*    fmov x0, d0 */
+		0x52800001,     /*    mov w1, #0 */
+		0xd65f03c0,     /*    ret */
+	};
 	const char *how = "no WidgetKit";
 
 	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
@@ -712,15 +737,19 @@ widgets_have_time(void)
 			continue;
 		}
 		uint32_t *at = (uint32_t *)((uintptr_t)_dyld_get_image_header(i) + WIDGET_TIME_AT);
+		uint32_t *at2 = (uint32_t *)((uintptr_t)_dyld_get_image_header(i) + WIDGET_TIME_AT2);
 		const vm_address_t page = (vm_address_t)at & ~(vm_address_t)(vm_page_size - 1);
 
-		if (page != (((vm_address_t)at + sizeof(now)) & ~(vm_address_t)(vm_page_size - 1)) || memcmp(at, was, sizeof(was)) != 0) {
+		if (page != (((vm_address_t)at2 + sizeof(was2)) & ~(vm_address_t)(vm_page_size - 1)) || memcmp(at, was, sizeof(was)) != 0 ||
+		    memcmp(at2, was2, sizeof(was2)) != 0) {
 			how = "another WidgetKit: left as it is";
 		} else if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
 			how = "its code cannot be written";
 		} else {
 			memcpy(at, now, sizeof(now));
+			memcpy(at2, now2, sizeof(now2));
 			sys_icache_invalidate(at, sizeof(now));
+			sys_icache_invalidate(at2, sizeof(now2));
 			how = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS ?
 			    "3 minutes more" : "written, but not to be run";
 		}
