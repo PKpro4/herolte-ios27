@@ -11,11 +11,13 @@
  * scion-kernel userland/src/inject_bluetool.c, Apple Public Source License 2.0).
  *
  * Without herobt= on the boot line, or without the kernel's /dev/cu.bluetooth, nothing is changed.
- * NOT RUN ON A PHONE.
+ * Run on the phone on 29 December 2026: the chip answers, bluetoothd starts its stack.
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <crt_externs.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -203,6 +205,45 @@ __attribute__((used)) static const struct { const void *replacement, *replacee; 
 };
 #endif
 
+/*
+ * Tests only, with /private/var/herolte/bt/log there: bluetoothd's own log. The logging library looks at OS_ACTIVITY_DT_MODE
+ * before this library's constructor runs, so the program is started again in place (the same pid: launchd's) with it set.
+ */
+#define BT_LOG_WANTED   "/private/var/herolte/bt/log"
+
+static void
+own_log(void)
+{
+	static const char *const places[] = { "/private/var/herolte/state/bluetoothd.log", "/private/var/mobile/Library/Logs/bluetoothd.log",
+		"/private/var/tmp/bluetoothd.log", "/dev/console" };
+
+	if (access(BT_LOG_WANTED, F_OK) != 0) {
+		return;
+	}
+	if (getenv("OS_ACTIVITY_DT_MODE") == NULL) {
+		char **argv = *_NSGetArgv(), path[1024];
+		uint32_t n = sizeof(path);
+
+		setenv("OS_ACTIVITY_DT_MODE", "YES", 1);
+		if (_NSGetExecutablePath(path, &n) == 0) {
+			execv(path, argv);
+		}
+		say("bluetoothd was not started again for its log: error %d", errno);
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(places) / sizeof(places[0]); i++) {
+		int fd = open(places[i], O_WRONLY | O_CREAT | O_APPEND | O_NOCTTY, 0644);
+
+		if (fd >= 0) {
+			(void)dup2(fd, 2);
+			close(fd);
+			say("bluetoothd's log goes to %s", places[i]);
+			fprintf(stderr, "==== bluetoothd %d\n", getpid());
+			return;
+		}
+	}
+}
+
 __attribute__((constructor)) static void
 bt_library_init(void)
 {
@@ -225,6 +266,7 @@ bt_library_init(void)
 		say("in BlueTool: ReleaseType Vendor, " ETC " is " BT_SCRIPTS);
 		return;
 	}
+	own_log();
 	setenv("BT_HCI_TRANSPORT", BT_TRANSPORT, 1);
 	no_scan_core("ScanCore", "EnableScanCore", kCFBooleanFalse);
 	no_scan_core("LowPowerCoreScan", "DisableLowPowerCoreScan", kCFBooleanTrue);
