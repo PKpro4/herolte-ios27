@@ -8,7 +8,7 @@
  *
  * In SpringBoard, only when /private/var/herolte/tour is there (test packages): the phone shows itself around, for a test
  * nobody watches. One step a line, SECONDS after SpringBoard's start and what to do: unlock, open BUNDLE, home, cc, uncc,
- * bright 0..100, buzz, sound N, stacks (the programs that listen say their threads), noalert (the alert in front is put away, as its own time limit would).
+ * bright 0..100, power, louder, quieter, buzz, sound N, stacks (the programs that listen say their threads), noalert (the alert in front is put away, as its own time limit would).
  *
  * In SpringBoard, always: a main thread that stands still for 20 s is said, with its callers, and one that has not moved for
  * 120 s ends SpringBoard, which launchd starts again (twice a start of the phone at most): seen on 29 December 2026, a
@@ -575,6 +575,25 @@ tour_step(void *context)
 				((void (*)(id, SEL, id))objc_msgSend)(c, sel_registerName("deactivateAlertItem:"), item);
 				how = "asked";
 			}
+		}
+	} else if (!strcmp(s->what, "power")) {
+		id a = shared("UIApplication", "sharedApplication");
+		how = "no Power button";
+		if (answers(a, "_simulateLockButtonPress")) {
+			((void (*)(id, SEL))objc_msgSend)(a, sel_registerName("_simulateLockButtonPress"));
+			how = "asked";
+		}
+	} else if (!strcmp(s->what, "louder") || !strcmp(s->what, "quieter")) {
+		const char *sel = s->what[0] == 'l' ? "increaseVolume" : "decreaseVolume";
+		id v = shared("SBVolumeControl", "sharedInstance");
+		if (!answers(v, sel)) {
+			v = shared("UIApplication", "sharedApplication");
+			v = answers(v, "volumeControl") ? ((id (*)(id, SEL))objc_msgSend)(v, sel_registerName("volumeControl")) : nil;
+		}
+		how = "no volume control";
+		if (answers(v, sel)) {
+			((void (*)(id, SEL))objc_msgSend)(v, sel_registerName(sel));
+			how = "asked";
 		}
 	} else if (!strcmp(s->what, "bright")) {
 		void (*set)(float, int) = (void (*)(float, int))symbol("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices",
