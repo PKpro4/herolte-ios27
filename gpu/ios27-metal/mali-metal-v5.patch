@@ -35,8 +35,21 @@ index 326c352..f621f13 100644
  	@echo "mali-metal: every mmd_* has its nmb_*'s type"
  
  clean:
+diff --git a/mali-metal/include/mali_metal.h b/mali-metal/include/mali_metal.h
+index 8871b68..c44238d 100644
+--- a/mali-metal/include/mali_metal.h
++++ b/mali-metal/include/mali_metal.h
+@@ -90,6 +90,8 @@ extern unsigned mm_zero_mutation;
+ struct mm_dispatch_report {
+    uint64_t job, thread_storage, table, wls, scratch;
+    uint32_t wls_size, wls_instances, wls_total;
++   uint32_t groups[3], group_size[3], work_registers;
++   char kernel[48];
+ };
+ bool mm_pass_dispatch_report(const struct mm_pass *, unsigned dispatch, struct mm_dispatch_report *);
+ /* After the GPU ran a pass: each job of a chain as the GPU left its header (exception status 0x01 = done, 0 = never
 diff --git a/mali-metal/src/air.c b/mali-metal/src/air.c
-index 2b05e6c..4c84ed1 100644
+index 2b05e6c..85f167b 100644
 --- a/mali-metal/src/air.c
 +++ b/mali-metal/src/air.c
 @@ -21,6 +21,8 @@
@@ -53,7 +66,7 @@ index 2b05e6c..4c84ed1 100644
  
  /* Bump when what a cache entry holds, or how a binary is made from AIR, changes (a new Mesa pin or patch too). */
 -#define MM_CACHE_VERSION 8 /* 2: pan_shader_info.ubo_mask is the constant buffers read (M2); 3: constant data;
-+#define MM_CACHE_VERSION 0x54 /* (arch 5, fourth: writeouts in program order) */
++#define MM_CACHE_VERSION 0x55 /* (arch 5, fifth: a writeout always names its target) */
 +#define MM_CACHE_VERSION_V6 8 /* 2: pan_shader_info.ubo_mask is the constant buffers read (M2); 3: constant data;
                              * 4: a fragment function's key holds its targets' formats (framebuffer fetch);
                              * 5: noperspective from the linked fragment function; 6: render functions' device
@@ -186,15 +199,122 @@ index 2b05e6c..4c84ed1 100644
        out->info.attribute_count =
           util_last_bit64((out->info.attributes_read & VERT_BIT_GENERIC_ALL) >> VERT_ATTRIB_GENERIC0);
     }
-@@ -1212,7 +1238,7 @@ compiled:;
+@@ -1094,8 +1120,71 @@ fail:
+ 
+ /* ---- kernels (M3) ------------------------------------------------------------------------------------------ */
+ 
+-#define MM_KERNEL_TRAILER 6 /* words: table ubo, device buffers, static bytes, threadgroup argument (0/1), its base,
+-                             * the textures whose sizes are queried */
++#define MM_KERNEL_TRAILER 7 /* words: table ubo, device buffers, static bytes, threadgroup argument (0/1), its base,
++                             * the textures whose sizes are queried, whether its groups may be split (0/1) */
++
++static bool
++mm_only_multiplied_by(nir_def *def, nir_intrinsic_op other)
++{
++   nir_foreach_use_including_if(use, def) {
++      if (nir_src_is_if(use) || nir_src_use_instr(use)->type != nir_instr_type_alu)
++         return false;
++      const nir_alu_instr *alu = nir_instr_as_alu(nir_src_use_instr(use));
++      if (alu->op != nir_op_imul)
++         return false;
++      const nir_intrinsic_instr *a = nir_src_as_intrinsic(alu->src[0].src), *b = nir_src_as_intrinsic(alu->src[1].src);
++      if (!(a && a->intrinsic == other) && !(b && b->intrinsic == other))
++         return false;
++   }
++   return true;
++}
++
++/* A kernel that cannot tell how its grid is cut into threadgroups: it asks for a thread's place in the grid and the
++ * grid's threads alone, has no threadgroup memory and no barrier. Its groups may be split into smaller ones. */
++static bool
++mm_kernel_splits(nir_shader *nir, const struct air_shader_info *info)
++{
++   if (info->threadgroup_bytes || info->has_threadgroup_arg)
++      return false;
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_call)
++               return false;
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            switch (intr->intrinsic) {
++            case nir_intrinsic_load_num_workgroups:
++               if (!mm_only_multiplied_by(&intr->def, nir_intrinsic_load_workgroup_size))
++                  return false;
++               break;
++            case nir_intrinsic_load_workgroup_size:
++               if (!mm_only_multiplied_by(&intr->def, nir_intrinsic_load_num_workgroups))
++                  return false;
++               break;
++            case nir_intrinsic_barrier:
++            case nir_intrinsic_load_workgroup_id:
++            case nir_intrinsic_load_workgroup_index:
++            case nir_intrinsic_load_local_invocation_id:
++            case nir_intrinsic_load_local_invocation_index:
++            case nir_intrinsic_load_shared:
++            case nir_intrinsic_store_shared:
++            case nir_intrinsic_shared_atomic:
++            case nir_intrinsic_shared_atomic_swap:
++            case nir_intrinsic_load_subgroup_id:
++            case nir_intrinsic_load_num_subgroups:
++            case nir_intrinsic_load_subgroup_invocation:
++            case nir_intrinsic_load_subgroup_size:
++               return false;
++            default:
++               break;
++            }
++         }
++      }
++   }
++   return true;
++}
+ 
+ bool
+ mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *fn, struct mm_kernel *out)
+@@ -1133,6 +1222,7 @@ mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *fn, s
+       nir_shader *nir = mm_air_translate(ctx, fn, NULL, 0, &info);
+       if (!nir)
+          goto fail_ctx;
++      const uint32_t splits = mm_kernel_splits(nir, &info);
+       /* Metal sizes the threadgroup at dispatch: the binary reads the size from the table, not from the shader. */
+       nir->info.workgroup_size_variable = true;
+       nir->info.shared_size = info.threadgroup_bytes;
+@@ -1183,7 +1273,7 @@ mm_compile_air_kernel(struct mm_device *dev, const struct mm_air_function *fn, s
+          util_dynarray_append_array(&binary, uint8_t, info.constant_data, csize);
+       const uint32_t trailer[MM_KERNEL_TRAILER] = {(uint32_t)kl.table, kl.buffers, info.threadgroup_bytes,
+                                                    info.has_threadgroup_arg, info.threadgroup_arg_base,
+-                                                   tex_sizes};
++                                                   tex_sizes, splits};
+       util_dynarray_append_array(&binary, uint32_t, trailer, MM_KERNEL_TRAILER);
+       util_dynarray_append(&binary, csize);
+       util_dynarray_append(&binary, cubo);
+@@ -1212,7 +1302,7 @@ compiled:;
     uint32_t trailer[MM_KERNEL_TRAILER];
     memcpy(trailer, (const uint8_t *)binary.data + binary.size - tail, sizeof(trailer));
     if (csize > binary.size - tail || (csize && (cubo < 0 || cubo >= (int32_t)out->cs.info.ubo_count)) ||
 -       trailer[0] >= out->cs.info.ubo_count || trailer[3] > 1 || (trailer[5] >> MM_MAX_TEXTURES))
-+       trailer[0] >= out->cs.info.ubo_count || trailer[3] > 1 || (trailer[5] >> MM_API_TEXTURES))
++       trailer[0] >= out->cs.info.ubo_count || trailer[3] > 1 || (trailer[5] >> MM_API_TEXTURES) || trailer[6] > 1)
        goto broken;
     out->table_ubo = (int)trailer[0];
     out->device_buffers = trailer[1];
+@@ -1220,6 +1310,7 @@ compiled:;
+    out->tg_arg = trailer[3];
+    out->tg_arg_base = trailer[4];
+    out->texture_sizes = trailer[5];
++   out->splits = trailer[6];
+    mm_air_constant_sizes(fn, out->cs.ubo_read);
+    const uint32_t code_size = binary.size - tail - csize;
+    out->cs.const_ubo = csize ? cubo : -1;
+@@ -1245,6 +1336,7 @@ compiled:;
+    }
+    memcpy(rsd.cpu, &out->cs.rsd, pan_size(RENDERER_STATE));
+    out->rsd = rsd.gpu;
++   snprintf(out->name, sizeof(out->name), "%s", fn->entry ? fn->entry : "-");
+    return true;
+ broken:
+    mm_set_error("mali-metal: the binary of %s has a broken trailer", fn->entry);
 diff --git a/mali-metal/src/drm_gpu.c b/mali-metal/src/drm_gpu.c
 index 04f7517..c632e2d 100644
 --- a/mali-metal/src/drm_gpu.c
@@ -259,7 +379,7 @@ index 04f7517..c632e2d 100644
        .ops = &drm_ops,
        .impl = g,
 diff --git a/mali-metal/src/encoder.c b/mali-metal/src/encoder.c
-index 5b494b7..b251931 100644
+index 5b494b7..de3963c 100644
 --- a/mali-metal/src/encoder.c
 +++ b/mali-metal/src/encoder.c
 @@ -35,6 +35,7 @@
@@ -1071,7 +1191,74 @@ index 5b494b7..b251931 100644
        payload.framebuffer = tagged_fbd;
     }
     struct pan_jc frag = {0};
-@@ -3331,7 +3688,8 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
+@@ -3178,6 +3535,21 @@ mm_pass_end(struct mm_pass *pass, uint64_t *vtc_jc, uint64_t *frag_jc)
+ 
+ /* ---- compute (M3) ----------------------------------------------------------------------------------------- */
+ 
++/* The threads of a group the hardware runs at once. Bifrost: MM_THREADS_PER_GROUP whatever the registers. Midgard: a
++ * core's 256 threads share its registers, 4 each; a kernel of 5 to 8 has 128, one of more 64 (midgard_ra.c). A larger
++ * group's job ends in a data invalid fault at the kernel's renderer state. */
++static uint32_t
++mm_kernel_max_threads(const struct mm_kernel *k)
++{
++#if PAN_ARCH <= 5
++   const unsigned regs = k->cs.info.work_reg_count;
++   return regs <= 4 ? MM_THREADS_PER_GROUP : regs <= 8 ? 128 : 64;
++#else
++   (void)k;
++   return MM_THREADS_PER_GROUP;
++#endif
++}
++
+ struct mm_kernel *
+ mm_kernel_new(struct mm_device *dev, const struct mm_air_function *fn)
+ {
+@@ -3216,6 +3588,8 @@ mm_kernel_get_props(const struct mm_kernel *k, struct mm_kernel_props *out)
+       .images = (uint32_t)k->cs.info.images_used,
+       .work_registers = k->cs.info.work_reg_count,
+       .scratch_bytes = k->cs.info.tls_size,
++      .max_threads = mm_kernel_max_threads(k),
++      .splits = k->splits,
+    };
+ }
+ 
+@@ -3263,7 +3637,8 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
+       mm_set_error("mali-metal: a dispatch without a compute pipeline state");
+       return false;
+    }
+-   const uint32_t *g = d->groups, *l = d->group_size;
++   uint32_t g[3] = {d->groups[0], d->groups[1], d->groups[2]};
++   uint32_t l[3] = {d->group_size[0], d->group_size[1], d->group_size[2]};
+    if (!l[0] || !l[1] || !l[2] || (uint64_t)l[0] * l[1] * l[2] > MM_DISPATCH_MAX_THREADS) {
+       mm_set_error("mali-metal: a threadgroup of %ux%ux%u threads (1 to %u)", l[0], l[1], l[2],
+                    MM_DISPATCH_MAX_THREADS);
+@@ -3271,6 +3646,25 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
+    }
+    if (!g[0] || !g[1] || !g[2])
+       return true; /* an empty grid: Metal runs nothing */
++   const uint32_t max_threads = mm_kernel_max_threads(k);
++   while (l[0] * l[1] * l[2] > max_threads) {
++      if (!k->splits) {
++         mm_set_error("mali-metal: kernel %s: a threadgroup of %ux%ux%u threads (at most %u with its %u registers)",
++                      k->name, l[0], l[1], l[2], max_threads, k->cs.info.work_reg_count);
++         return false;
++      }
++      /* the longest side, by its smallest factor: the same threads of the same grid in more groups */
++      const unsigned i = l[0] >= l[1] && l[0] >= l[2] ? 0 : l[1] >= l[2] ? 1 : 2;
++      uint32_t f = 2;
++      while (l[i] % f)
++         f++;
++      if (g[i] > UINT32_MAX / f) {
++         mm_set_error("mali-metal: a grid of %u threadgroups", g[i]);
++         return false;
++      }
++      l[i] /= f;
++      g[i] *= f;
++   }
+    /* INVOCATION packs the six counts minus one into 32 bits, each in ceil(log2) of them (pan_pack_work_groups_compute) */
+    unsigned bits = 0;
+    for (unsigned i = 0; i < 3; i++)
+@@ -3331,7 +3725,8 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
     /* Textures and samplers, as a draw's. */
     uint64_t textures = 0, samplers = 0;
     if (info->texture_count) {
@@ -1081,7 +1268,7 @@ index 5b494b7..b251931 100644
        if (!t.cpu)
           return false;
        for (unsigned i = 0; i < info->texture_count; i++) {
-@@ -3339,7 +3697,11 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
+@@ -3339,7 +3734,11 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
              mm_set_error("mali-metal: kernel texture %u is %s", i, d->textures[i] ? "memoryless" : "not bound");
              return false;
           }
@@ -1093,7 +1280,7 @@ index 5b494b7..b251931 100644
        }
        textures = t.gpu;
     }
-@@ -3364,7 +3726,7 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
+@@ -3364,7 +3763,7 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
     uint64_t attributes = 0, attribute_buffers = 0;
     const uint32_t images = (uint32_t)info->images_used;
     if (info->images_used) {
@@ -1102,7 +1289,7 @@ index 5b494b7..b251931 100644
           mm_set_error("mali-metal: not supported: a kernel that writes textures (MM_VISIBLE=1 turns it on)");
           return false;
        }
-@@ -3506,10 +3868,10 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
+@@ -3506,10 +3905,10 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
        tls.tls.size = info->tls_size;
        const unsigned size =
           pan_get_total_stack_size(info->tls_size, pan_query_thread_tls_alloc(&props), core_id_range);
@@ -1116,7 +1303,18 @@ index 5b494b7..b251931 100644
     }
     if (wls) {
        const struct pan_compute_dim local = {l[0], l[1], l[2]}, dim = {g[0], g[1], g[2]};
-@@ -3590,7 +3952,7 @@ mm_pass_heap_used(const struct mm_pass *pass)
+@@ -3549,6 +3948,10 @@ mm_pass_dispatch(struct mm_pass *pass, const struct mm_dispatch *d)
+    rep.job = job.gpu;
+    rep.thread_storage = tsd.gpu;
+    rep.table = table.gpu;
++   memcpy(rep.groups, g, sizeof(rep.groups));
++   memcpy(rep.group_size, l, sizeof(rep.group_size));
++   rep.work_registers = info->work_reg_count;
++   snprintf(rep.kernel, sizeof(rep.kernel), "%s", k->name);
+    if (pass->dispatches < ARRAY_SIZE(pass->dbg_dispatch))
+       pass->dbg_dispatch[pass->dispatches] = rep;
+    pass->dispatches++;
+@@ -3590,7 +3993,7 @@ mm_pass_heap_used(const struct mm_pass *pass)
        return 0;
     const struct mm_bo *h = &pass->dev->tiler_heap;
     uint64_t bottom = 0;
@@ -1125,7 +1323,7 @@ index 5b494b7..b251931 100644
     if (!h->size || bottom <= h->gpu || bottom > h->gpu + h->size)
        return 0;
     return bottom - h->gpu;
-@@ -3604,6 +3966,8 @@ mm_pass_destroy_done(struct mm_pass *pass, bool gpu_done)
+@@ -3604,6 +4007,8 @@ mm_pass_destroy_done(struct mm_pass *pass, bool gpu_done)
        return;
     /* before the pool goes: where the GPU left the heap's bottom (it writes the descriptor as its tiler takes chunks) */
     const uint64_t used = pass->holds_heap && gpu_done ? mm_pass_heap_used(pass) : 0;
@@ -1134,7 +1332,16 @@ index 5b494b7..b251931 100644
     pass->pool.recycle = gpu_done;
     mm_pool_finish(&pass->pool);
     if (pass->holds_heap)
-@@ -3835,8 +4199,8 @@ mm_dump_polygon_list(const struct mm_pass *pass, FILE *f)
+@@ -3776,6 +4181,8 @@ mm_pass_rt_report(const struct mm_pass *pass, unsigned rt, struct mm_rt_report *
+    if (!pass->fbd.cpu || rt >= pass->layout.rt_count)
+       return false;
+    const char *rts = (const char *)pass->fbd.cpu + ALIGN_POT(pan_size(FRAMEBUFFER), pan_alignment(RENDER_TARGET));
++   if (pass->z_image || pass->s_image) /* the depth and stencil extension comes first (pan_emit_fbd) */
++      rts += pan_size(ZS_CRC_EXTENSION);
+    pan_unpack((const struct mali_rgb_render_target_packed *)(rts + rt * pan_size(RENDER_TARGET)), RGB_RENDER_TARGET,
+               r);
+    *out = (struct mm_rt_report){
+@@ -3835,8 +4242,8 @@ mm_dump_polygon_list(const struct mm_pass *pass, FILE *f)
  {
     const struct mm_bo *h = &pass->dev->tiler_heap;
     uint64_t plist = 0, bottom = 0;
@@ -1145,7 +1352,7 @@ index 5b494b7..b251931 100644
     fprintf(f, "mali-metal:   tiler: polygon list 0x%llx, heap 0x%llx..0x%llx, bottom now 0x%llx\n",
             (unsigned long long)plist, (unsigned long long)h->gpu, (unsigned long long)(h->gpu + h->size),
             (unsigned long long)bottom);
-@@ -3874,8 +4238,10 @@ mm_pass_dump(const struct mm_pass *pass, FILE *f)
+@@ -3874,8 +4281,10 @@ mm_pass_dump(const struct mm_pass *pass, FILE *f)
     mm_dump_words(f, "framebuffer descriptor", pass->fbd.gpu, pass->fbd.cpu,
                   ALIGN_POT(pan_size(FRAMEBUFFER), pan_alignment(RENDER_TARGET)) + pan_size(RENDER_TARGET));
     mm_dump_words(f, "fragment job", pass->frag_job.gpu, pass->frag_job.cpu, pan_size(FRAGMENT_JOB));
@@ -1157,7 +1364,7 @@ index 5b494b7..b251931 100644
     mm_dump_polygon_list(pass, f);
     mm_dump_words(f, "thread storage", pass->tls.gpu, pass->tls.cpu, pan_size(LOCAL_STORAGE));
     for (unsigned d = 0; d < pass->dbg_draws; d++) {
-@@ -3921,14 +4287,22 @@ mm_pass_dump(const struct mm_pass *pass, FILE *f)
+@@ -3921,14 +4330,22 @@ mm_pass_dump(const struct mm_pass *pass, FILE *f)
                      "fpk %d/%d, kill %u update %u, stencil %d\n",
                   (unsigned long long)r.shader.shader, r.multisample_misc.depth_function,
                   r.stencil_mask_misc.alpha_test_compare_function, r.multisample_misc.sample_mask,
@@ -1180,7 +1387,7 @@ index 5b494b7..b251931 100644
           }
        }
        if (vj) {
-@@ -4000,6 +4374,8 @@ mm_pass_same_targets(const struct mm_pass *pass, const struct mm_pass *next)
+@@ -4000,6 +4417,8 @@ mm_pass_same_targets(const struct mm_pass *pass, const struct mm_pass *next)
  const char *
  mm_pass_why_not_continue(const struct mm_pass *pass, const struct mm_pass *next)
  {
@@ -1189,7 +1396,7 @@ index 5b494b7..b251931 100644
     if (!mm_pass_same_targets(pass, next))
        return "attachments";
     if (!pass->ended || next->ended || next->draws)
-@@ -4137,8 +4513,12 @@ mm_write_probe(struct mm_gpu *gpu, void *import, uint64_t import_size, FILE *f)
+@@ -4137,8 +4556,12 @@ mm_write_probe(struct mm_gpu *gpu, void *import, uint64_t import_size, FILE *f)
        const struct pan_ptr job = {.cpu = (char *)jobs.cpu + 0x100 * k, .gpu = jobs.gpu + 0x100 * k};
        pan_section_pack(job.cpu, WRITE_VALUE_JOB, PAYLOAD, cfg) {
           cfg.address = dst[k].gpu;
@@ -1202,7 +1409,7 @@ index 5b494b7..b251931 100644
        }
        pan_jc_add_job(&jc, MALI_JOB_TYPE_WRITE_VALUE, false, false, 0, 0, &job, false);
     }
-@@ -4156,7 +4536,7 @@ mm_write_probe(struct mm_gpu *gpu, void *import, uint64_t import_size, FILE *f)
+@@ -4156,7 +4579,7 @@ mm_write_probe(struct mm_gpu *gpu, void *import, uint64_t import_size, FILE *f)
     for (unsigned k = 0; k < n; k++) {
        uint32_t status;
        memcpy(&status, (char *)jobs.cpu + 0x100 * k, 4);
@@ -1211,7 +1418,22 @@ index 5b494b7..b251931 100644
        fprintf(f, "mali-metal: probe: job %u, exception status 0x%02x (%s): %s at GPU 0x%llx reads 0x%016llx: %s\n", k,
                status, mm_exception_name(status), dst[k].where, (unsigned long long)dst[k].gpu, (unsigned long long)got,
                got == want ? "right" : "WRONG");
-@@ -4307,9 +4687,9 @@ mm_pass_hang_report(const struct mm_pass *pass, const char *what, uint64_t vtc_j
+@@ -4270,6 +4693,14 @@ mm_pass_hang_report(const struct mm_pass *pass, const char *what, uint64_t vtc_j
+                 mm_job_type_name(jobs[j].type), jobs[j].type, jobs[j].index, of, jobs[j].exception,
+                 mm_exception_name(jobs[j].exception), jobs[j].first_incomplete, (unsigned long long)jobs[j].fault,
+                 j == first_bad ? "  <- the first not done" : "");
++         for (unsigned k = 0; pass->compute && k < MIN2(pass->dispatches, ARRAY_SIZE(pass->dbg_dispatch)); k++) {
++            const struct mm_dispatch_report *r = &pass->dbg_dispatch[k];
++            if (r->job == jobs[j].gpu)
++               mm_log("mali-metal: hang:   dispatch %u: kernel %s, %ux%ux%u groups of %ux%ux%u, %u registers, "
++                      "threadgroup memory %u, scratch 0x%llx", k, r->kernel, r->groups[0], r->groups[1], r->groups[2],
++                      r->group_size[0], r->group_size[1], r->group_size[2], r->work_registers, r->wls_size,
++                      (unsigned long long)r->scratch);
++         }
+       }
+       bool tiler = false;
+       const struct mm_draw_note *note = mm_note_of_job(pass, jobs[first_bad].gpu, &tiler);
+@@ -4307,9 +4738,9 @@ mm_pass_hang_report(const struct mm_pass *pass, const char *what, uint64_t vtc_j
     }
     const struct mm_bo *h = &pass->dev->tiler_heap;
     uint64_t plist = 0, bottom = 0, top = 0;
@@ -1490,7 +1712,7 @@ index e71c5d9..d525e87 100644
        pass->zs_frame_shader_code = fs->code;
     else
 diff --git a/mali-metal/src/mm_private.h b/mali-metal/src/mm_private.h
-index 23d3bb4..71024a6 100644
+index 23d3bb4..b30dcb8 100644
 --- a/mali-metal/src/mm_private.h
 +++ b/mali-metal/src/mm_private.h
 @@ -22,7 +22,7 @@
@@ -1549,7 +1771,16 @@ index 23d3bb4..71024a6 100644
  #define MM_KT_BYTES (MM_KT_SRGB + 16)
  struct mm_kernel {
     struct mm_device *dev;
-@@ -310,6 +322,13 @@ bool mm_lower_srgb_images(struct nir_shader *nir, int table);
+@@ -297,6 +309,8 @@ struct mm_kernel {
+    uint32_t static_wls;      /* bytes of the kernel's own threadgroup arrays */
+    bool tg_arg;              /* a [[threadgroup(0)]] argument, at tg_arg_base */
+    uint32_t tg_arg_base;
++   bool splits;              /* it cannot tell how its grid is cut into groups (mm_kernel_splits) */
++   char name[48];            /* for the hang report */
+ };
+ struct nir_shader;
+ struct pan_varying_layout;
+@@ -310,6 +324,13 @@ bool mm_lower_srgb_images(struct nir_shader *nir, int table);
  extern unsigned mm_srgb_mutation;
  extern unsigned mm_swizzle_mutation; /* tests: 1 drops a texture's swizzle (the frontend before it had one) */
  
@@ -1877,6 +2108,19 @@ index 4c8bdbc..b23173e 100644
  struct mm_buffer_binding {
     uint64_t gpu;
     const void *cpu;
+diff --git a/native-metal/include/mm_pipeline.h b/native-metal/include/mm_pipeline.h
+index 89068e0..da8c788 100644
+--- a/native-metal/include/mm_pipeline.h
++++ b/native-metal/include/mm_pipeline.h
+@@ -70,6 +70,8 @@ struct mm_kernel_props {
+    uint32_t textures, samplers;       /* the tables' lengths */
+    uint32_t images;                   /* bit n: texture n is written or read as an image (access::write, read_write) */
+    uint32_t work_registers, scratch_bytes;
++   uint32_t max_threads;              /* a threadgroup's, as the hardware runs this kernel */
++   bool splits;                       /* larger ones (to MM_THREADS_PER_GROUP) are split: the kernel cannot tell */
+ };
+ void mm_kernel_get_props(const struct mm_kernel *, struct mm_kernel_props *);
+ 
 diff --git a/native-metal/include/mm_shader.h b/native-metal/include/mm_shader.h
 index 82497fb..82ac411 100644
 --- a/native-metal/include/mm_shader.h
@@ -1942,6 +2186,22 @@ index 70f4186..730fa56 100644
        return false;
     }
     e->samplers[slot][index] = s ? s->s : NULL;
+diff --git a/native-metal/src/encode/compute.c b/native-metal/src/encode/compute.c
+index 5bfa80b..38cfef3 100644
+--- a/native-metal/src/encode/compute.c
++++ b/native-metal/src/encode/compute.c
+@@ -103,9 +103,9 @@ mmd_compute_dispatch(NmbEncoder *e, const uint64_t size[3], const uint64_t per_g
+       d.groups[i] = (uint32_t)groups;
+       d.group_size[i] = (uint32_t)per_group[i];
+    }
+-   if (threads_in_group > e->kernel->max_threads) {
++   if (threads_in_group > e->kernel->takes_threads) {
+       MMD_REFUSE(MM_DRIVER ": %llu threads in a threadgroup, past the pipeline's %llu",
+-                 (unsigned long long)threads_in_group, (unsigned long long)e->kernel->max_threads);
++                 (unsigned long long)threads_in_group, (unsigned long long)e->kernel->takes_threads);
+       return false;
+    }
+    memcpy(d.buffers, e->bind[0], sizeof(d.buffers));
 diff --git a/native-metal/src/mesa/air_function.c b/native-metal/src/mesa/air_function.c
 index b9468df..5120d8f 100644
 --- a/native-metal/src/mesa/air_function.c
@@ -2227,6 +2487,34 @@ index 1f73339..6ca52ea 100644
     if (!f)
        return false;
     struct mm_cache_header h;
+diff --git a/native-metal/src/pipeline/compute_pipeline.c b/native-metal/src/pipeline/compute_pipeline.c
+index bf11e9b..51d584f 100644
+--- a/native-metal/src/pipeline/compute_pipeline.c
++++ b/native-metal/src/pipeline/compute_pipeline.c
+@@ -29,7 +29,10 @@ mo_compute_pipeline(NmbDevice *d, NmbFunction *fn, uint64_t max_threads)
+    }
+    mm_set_call(NULL);
+    cp->device = d;
+-   cp->max_threads = max_threads && max_threads < MM_THREADS_PER_GROUP ? max_threads : MM_THREADS_PER_GROUP;
++   struct mm_kernel_props props;
++   mm_kernel_get_props(cp->k, &props);
++   cp->max_threads = max_threads && max_threads < props.max_threads ? max_threads : props.max_threads;
++   cp->takes_threads = props.splits ? MM_THREADS_PER_GROUP : props.max_threads;
+    return cp;
+ }
+ 
+diff --git a/native-metal/src/pipeline/pipeline.h b/native-metal/src/pipeline/pipeline.h
+index d925d3f..ffe3a58 100644
+--- a/native-metal/src/pipeline/pipeline.h
++++ b/native-metal/src/pipeline/pipeline.h
+@@ -49,6 +49,7 @@ struct NmbComputePipeline {
+    NmbDevice *device;
+    struct mm_kernel *k;
+    uint64_t max_threads;
++   uint64_t takes_threads; /* what a dispatch may have, past what is reported: groups that split */
+    struct mo_samplers samplers;
+    uint32_t textures_3d; /* bit n: the kernel's texture n is a texture3d (mo_textures_3d) */
+    uint32_t textures_cube; /* bit n: ... a texturecube or depthcube (mo_textures_cube) */
 diff --git a/native-metal/src/queue/submit.c b/native-metal/src/queue/submit.c
 index 393ce61..83899b0 100644
 --- a/native-metal/src/queue/submit.c
