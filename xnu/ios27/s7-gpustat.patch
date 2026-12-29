@@ -1,0 +1,79 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -91,6 +91,49 @@
+ static uint32_t hg_sleep_us = 50;
+ static bool hg_run_nap;         /* set by herolte_gpu_submit() and (0334) the present path: holding only hg_mtx */
+ static uint32_t hg_sleep_present = 1;   /* (0334) herogpu_sleep_present=0: the frame's scaling job spins as before */
++
++/*
++ * Boot-arg herogpu_spin: how many times a client's job is looked at, 10 us apart, before its wait goes to sleep (4). Most jobs of
++ * an animation last 100 to 400 us, and every sleep ends late; more looks trade a core's time for a shorter frame.
++ */
++static uint32_t hg_spin_polls = 4;
++
++/* What the clients' jobs last, by slot (0: fragment, 1: vertex, tiler and compute), a line each 10 s of work. Holding hg_mtx. */
++static uint32_t hg_js_jobs[2], hg_js_hist[2][6], hg_js_naps;
++static uint64_t hg_js_us[2], hg_js_since;
++
++static uint64_t hg_us_since(uint64_t start);
++
++static void
++hg_job_stats(unsigned js, uint64_t us)
++{
++	static const uint16_t steps[5] = { 100, 200, 400, 800, 1600 };
++	unsigned k = 0;
++	while (k < 5 && us >= steps[k]) {
++		k++;
++	}
++	hg_js_jobs[js]++;
++	hg_js_us[js] += us;
++	hg_js_hist[js][k]++;
++	if (!hg_js_since) {
++		hg_js_since = mach_absolute_time();
++		return;
++	}
++	if (hg_js_jobs[0] + hg_js_jobs[1] < 4000) {
++		return;
++	}
++	uint64_t span = hg_us_since(hg_js_since);
++	for (unsigned s = 0; s < 2; s++) {
++		printf("HEROLTE GPU: %u ms: %s jobs %u, %u us each; <100 us %u <200 %u <400 %u <800 %u <1600 %u more %u; %u sleeps\n",
++		    (uint32_t)(span / 1000), s ? "vertex" : "fragment", hg_js_jobs[s], (uint32_t)(hg_js_us[s] / (hg_js_jobs[s] ? hg_js_jobs[s] : 1)),
++		    hg_js_hist[s][0], hg_js_hist[s][1], hg_js_hist[s][2], hg_js_hist[s][3], hg_js_hist[s][4], hg_js_hist[s][5], hg_js_naps);
++	}
++	bzero(hg_js_jobs, sizeof(hg_js_jobs));
++	bzero(hg_js_hist, sizeof(hg_js_hist));
++	bzero(hg_js_us, sizeof(hg_js_us));
++	hg_js_naps = 0;
++	hg_js_since = mach_absolute_time();
++}
+ 
+ static void
+ hg_usleep(unsigned us)
+@@ -791,8 +834,9 @@
+ 		if ((jirq & ((1u << js) | (1u << (js + 16)))) || mirq || (girq & 0x81)) {
+ 			break;
+ 		}
+-		if (nap && i >= 4) {
+-			hg_usleep(nap);
++		if (nap && i >= hg_spin_polls) {
++			hg_js_naps++;
++			hg_usleep(nap);
+ 			i += nap / 10 - 1;      /* the same ~200 ms bound as the spinning loop */
+ 		} else {
+ 			delay(10);
+@@ -2258,6 +2302,7 @@
+ 		if (us) {
+ 			*us = hg_us_since(start);
+ 		}
++		hg_job_stats(js, hg_us_since(start));
+ 	}
+ 	lck_mtx_unlock(hg_mtx);
+ 	return status;
+@@ -4086,4 +4131,5 @@
+ 
+ 	PE_parse_boot_argn("herogpu_flush", &hg_flush_mode, sizeof(hg_flush_mode));
++	PE_parse_boot_argn("herogpu_spin", &hg_spin_polls, sizeof(hg_spin_polls));
+ 	PE_parse_boot_argn("herogpu_sleep_us", &hg_sleep_us, sizeof(hg_sleep_us));
+ 	PE_parse_boot_argn("herogpu_sleep_present", &hg_sleep_present, sizeof(hg_sleep_present));
