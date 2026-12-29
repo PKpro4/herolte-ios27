@@ -16,7 +16,7 @@
  * such report all threads of SpringBoard are said, and those of chronod (the widgets' server, where SpringBoard's start waited).
  *
  * In any other program, only when /private/var/herolte/sample says 1 (test packages): its busy threads, 6 and 12 s after
- * its start, and all of them at 20 s.
+ * its start, and all of them at 20 s. In cameracaptured and backboardd instead, at the tour's step "stacks": a profile.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
@@ -255,6 +255,121 @@ say_threads(const char *why, int least)
 	mach_port_deallocate(mach_task_self(), self);
 }
 
+/*
+ * Where a program's processor time goes: its running threads looked at every 7 ms for 3.5 s, each with its callers. A line for
+ * each look into state/prof-PROGRAM.txt (the innermost first), to be put together elsewhere; the most seen ones are said.
+ */
+#define LOOKS           500
+#define LOOK_DEEP       24
+#define PROFILES        6               /* of one program */
+
+struct seen {
+	const void *image, *start;
+	const char *file, *name;
+	unsigned self, all, look;
+};
+
+static void *
+profile(void *context)
+{
+	static struct seen seen[600];
+	static unsigned profiles;
+	const mach_port_t self = mach_thread_self();
+	char path[96];
+	unsigned n = 0, stacks = 0, looks;
+
+	(void)context;
+	if (++profiles > PROFILES) {
+		return NULL;
+	}
+	memset(seen, 0, sizeof(seen));
+	snprintf(path, sizeof(path), "/private/var/herolte/state/prof-%.32s.txt", getprogname());
+	FILE *f = fopen(path, "a");
+	const uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	for (looks = 0; looks < LOOKS && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from < 6000000000ull; looks++) {
+		thread_act_array_t list = NULL;
+		mach_msg_type_number_t count = 0;
+
+		if (task_threads(mach_task_self(), &list, &count) != KERN_SUCCESS) {
+			break;
+		}
+		for (mach_msg_type_number_t i = 0; i < count; i++) {
+			thread_basic_info_data_t info = { 0 };
+			mach_msg_type_number_t size = THREAD_BASIC_INFO_COUNT;
+			void *at[LOOK_DEEP];
+
+			if (list[i] != self && thread_info(list[i], THREAD_BASIC_INFO, (thread_info_t)&info, &size) == KERN_SUCCESS &&
+			    info.run_state == TH_STATE_RUNNING) {
+				const int deep = thread_callers(list[i], at, LOOK_DEEP);
+
+				stacks++;
+				if (f != NULL) {
+					fprintf(f, "%u %u", looks, i);
+				}
+				for (int k = 0; k < deep; k++) {
+					Dl_info d = { 0 };
+					unsigned j;
+
+					if (dladdr(at[k], &d) == 0 || d.dli_fname == NULL) {
+						continue;
+					}
+					const char *file = strrchr(d.dli_fname, '/') != NULL ? strrchr(d.dli_fname, '/') + 1 : d.dli_fname;
+					const void *start = d.dli_saddr != NULL ? d.dli_saddr : d.dli_fbase;
+					if (f != NULL) {
+						fprintf(f, " %s+0x%lx", file, (unsigned long)((uintptr_t)at[k] - (uintptr_t)d.dli_fbase));
+					}
+					for (j = 0; j < n && seen[j].start != start; j++) {
+					}
+					if (j == n) {
+						if (n == sizeof(seen) / sizeof(seen[0])) {
+							continue;
+						}
+						seen[n++] = (struct seen){ .image = d.dli_fbase, .start = start, .file = file, .name = d.dli_sname };
+					}
+					seen[j].self += k == 0;
+					if (seen[j].look != stacks) {   /* once a stack */
+						seen[j].look = stacks;
+						seen[j].all++;
+					}
+				}
+				if (f != NULL) {
+					fputc('\n', f);
+				}
+			}
+			mach_port_deallocate(mach_task_self(), list[i]);
+		}
+		vm_deallocate(mach_task_self(), (vm_address_t)list, count * sizeof(*list));
+		usleep(7000);
+	}
+	const uint64_t took = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from) / 1000000;
+	if (f != NULL) {
+		fprintf(f, "== %u looks, %llu ms, %u running threads seen\n", looks, took, stacks);
+		fclose(f);
+	}
+	say("profile: %u looks in %llu ms, %u running threads seen (%s)", looks, took, stacks, f != NULL ? path : "no file");
+	for (int by = 0; by < 2; by++) {
+		for (int line = 0; line < 22; line++) {
+			unsigned best = 0, most = 0;
+
+			for (unsigned j = 0; j < n; j++) {
+				const unsigned v = by == 0 ? seen[j].self : seen[j].all;
+				if (v > most) {
+					most = v;
+					best = j;
+				}
+			}
+			if (most < 3) {
+				break;
+			}
+			say(" %s %u: %s+0x%lx (%.60s)", by == 0 ? "at" : "in", most, seen[best].file,
+			    (unsigned long)((uintptr_t)seen[best].start - (uintptr_t)seen[best].image), seen[best].name != NULL ? seen[best].name : "?");
+			*(by == 0 ? &seen[best].self : &seen[best].all) = 0;
+		}
+	}
+	mach_port_deallocate(mach_task_self(), self);
+	return NULL;
+}
+
 static void
 stacks_when_asked(int least)
 {
@@ -262,7 +377,16 @@ stacks_when_asked(int least)
 
 	notify_register_dispatch(STACKS_WANTED, &token, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(int t) {
 		(void)t;
-		say_threads("asked by SpringBoard's guard", least);
+		static bool busy;
+
+		if (least < 0) {
+			if (!__atomic_exchange_n(&busy, true, __ATOMIC_ACQUIRE)) {
+				(void)profile(NULL);
+				__atomic_store_n(&busy, false, __ATOMIC_RELEASE);
+			}
+		} else {
+			say_threads("asked by SpringBoard's guard", least);
+		}
 	});
 }
 
@@ -436,7 +560,7 @@ tour_step(void *context)
 			how = "asked";
 		}
 	} else if (!strcmp(s->what, "stacks")) {
-		(void)notify_post(STACKS_WANTED);
+		how = notify_post(STACKS_WANTED) == NOTIFY_STATUS_OK ? "asked" : "not posted";
 	} else if (!strcmp(s->what, "noalert")) {
 		id c = shared("SBAlertItemsController", "sharedInstance");
 		id item = answers(c, "visibleAlertItem") ? ((id (*)(id, SEL))objc_msgSend)(c, sel_registerName("visibleAlertItem")) : nil;
@@ -525,8 +649,10 @@ guard_init(void)
 		(void)read(wanted, &yes, 1);
 		close(wanted);
 	}
-	if (yes == '1' && !strcmp(getprogname(), "cameracaptured")) {
-		stacks_when_asked(50);          /* the tour's step "stacks", while the camera is open */
+	if (!strcmp(getprogname(), "cameracaptured") || !strcmp(getprogname(), "backboardd")) {
+		if (yes == '1') {
+			stacks_when_asked(-1);          /* the tour's step "stacks" */
+		}
 		return;
 	}
 	if (yes == '1') {
