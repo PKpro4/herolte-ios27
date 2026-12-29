@@ -2257,7 +2257,7 @@ index 9da542f..5a6cfeb 100644
 + * (HERO_PROF: mach_msg2_trap 32.7%). The first polls still spin, for the shortest jobs.
 + * herogpu_sleep_us=0 spins as before.
 + */
-+static uint32_t hg_sleep_us = 50;
++static uint32_t hg_sleep_us = 20;
 +static bool hg_run_nap;         /* set by herolte_gpu_submit() and (0334) the present path: holding only hg_mtx */
 +static uint32_t hg_sleep_present = 1;   /* (0334) herogpu_sleep_present=0: the frame's scaling job spins as before */
 +
@@ -2302,10 +2302,10 @@ index 9da542f..5a6cfeb 100644
  static uint32_t hg_affinity = 1;
 +/*
 + * Boot-arg herogpu_flush: the GPU cache's cleaning around clients' jobs, which are some 1600 a second in an animation.
-+ * 0: before and after every job, as Linux's panfrost. 1 (default): only after, as a job begun finds it clean already.
-+ * 2: and not after vertex jobs either, whose results the fragment job reads through the same cache.
++ * 0: before and after every job, as Linux's panfrost. 1: only after, as a job begun finds it clean already.
++ * 2 (default): and not after vertex jobs either, whose results the fragment job reads through the same cache.
 + */
-+static uint32_t hg_flush_mode = 1;
++static uint32_t hg_flush_mode = 2;
  /* GPU VA of the job chain hg_run() starts, and of its header (for the log). */
  static uint64_t hg_job_va = HG_TEST_VA;
  static vm_offset_t hg_job_cpu;

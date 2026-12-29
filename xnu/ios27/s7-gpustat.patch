@@ -2,15 +2,15 @@ diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
 --- a/bsd/dev/herolte_gpu.c
 +++ b/bsd/dev/herolte_gpu.c
 @@ -91,6 +91,49 @@
- static uint32_t hg_sleep_us = 50;
+ static uint32_t hg_sleep_us = 20;
  static bool hg_run_nap;         /* set by herolte_gpu_submit() and (0334) the present path: holding only hg_mtx */
  static uint32_t hg_sleep_present = 1;   /* (0334) herogpu_sleep_present=0: the frame's scaling job spins as before */
 +
 +/*
-+ * Boot-arg herogpu_spin: how many times a client's job is looked at, 10 us apart, before its wait goes to sleep (4). Most jobs of
-+ * an animation last 100 to 400 us, and every sleep ends late; more looks trade a core's time for a shorter frame.
++ * Boot-arg herogpu_spin: how many times a client's job is looked at, 10 us apart, before its wait goes to sleep (30). Most jobs of
++ * an animation last 100 to 400 us, and every sleep ends late: with 4 a fragment job took 750 us, with 30 it takes 400.
 + */
-+static uint32_t hg_spin_polls = 4;
++static uint32_t hg_spin_polls = 30;
 +
 +/* What the clients' jobs last, by slot (0: fragment, 1: vertex, tiler and compute), a line each 10 s of work. Holding hg_mtx. */
 +static uint32_t hg_js_jobs[2], hg_js_hist[2][6], hg_js_naps;
