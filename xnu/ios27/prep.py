@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""prep.py SCION S8PLUS S7PATCH: make Scion's checkout (7b94c047) build the Galaxy S7's (HEROLTE) iOS 27 kernel.
+"""prep.py SCION S8PLUS S7PATCH...: make Scion's checkout (7b94c047) build the Galaxy S7's (HEROLTE) iOS 27 kernel.
 
 Order, as Cypsix/s8plus-ios' README gives it: Scion's xnu commit, Scion's shared drivers (profiles/ios-27.copy), the S8+'s
 versions of those drivers over them, the S8+'s kernel patch; then ours. The build copies the shared drivers after the stage
 scripts have run, so a file that a patch makes itself is taken out of the copy list: the patch's version is the one built.
 """
 import pathlib, re, shutil, sys
-scion, s8, ours = (pathlib.Path(a).resolve() for a in sys.argv[1:4])
-patches = [s8 / 'ios27/kernel/s8plus-ios27.patch', ours]
+scion, s8, *ours = (pathlib.Path(a).resolve() for a in sys.argv[1:])
+patches = [s8 / 'ios27/kernel/s8plus-ios27.patch', *ours]
 touched = set()
 for p in patches:
     touched |= set(re.findall(r'^\+\+\+ b/(.+?)\s*$', p.read_text(errors='surrogateescape'), re.M))

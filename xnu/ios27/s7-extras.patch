@@ -1,0 +1,912 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index dc6d6d7..1bc6267 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -184,6 +184,7 @@ bsd/dev/herolte_battery.c	optional scion_generic_arm64
+ bsd/dev/herolte_gpu.c	optional scion_generic_arm64
+ bsd/dev/herolte_drop.c	optional scion_generic_arm64
+ bsd/dev/herolte_stubs.c	optional scion_generic_arm64
++bsd/dev/herolte_extras.c	optional scion_generic_arm64
+ bsd/dev/a5xelte_keys.c	optional scion_generic_arm64
+ bsd/dev/a5xelte_touch.c	optional scion_generic_arm64
+ bsd/dev/sweet_sample.c	optional scion_generic_arm64
+diff --git a/bsd/dev/herolte_extras.c b/bsd/dev/herolte_extras.c
+new file mode 100644
+index 0000000..357116e
+--- /dev/null
++++ b/bsd/dev/herolte_extras.c
+@@ -0,0 +1,825 @@
++/*
++ * The Galaxy S7 (HEROLTE, SM-G930F, Exynos 8890) on iOS 27: three features of the S7's iOS 16 kernel, ported.
++ *   herokeys=1   the two capacitive keys and their light (0347, supply 0348)
++ *   herotorch=1  /dev/hakios-torch, the rear LED as a torch (0353)
++ *   heropanel=1  the S6E3HA3 asleep while the display is off (0359)
++ * All three default to 0: a feature that is off maps and touches no hardware.
++ *
++ * Self-contained: its own copy of the polled HSI2C9 access to the S2MPB02 (from herolte_gl.c, 0342). Nothing here needs
++ * herolte_gl.c. One lock serialises the S2MPB02's bus between the torch and the keys' supply.
++ *
++ * Not yet run on a phone under iOS 27.
++ */
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) && !defined(ARM64_BOARD_CONFIG_STARLTE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/types.h>
++#include <sys/errno.h>
++#include <sys/conf.h>
++#include <sys/uio.h>
++#include <sys/proc.h>
++#include <sys/sysctl.h>
++#include <miscfs/devfs/devfs.h>
++#include <mach/mach_types.h>
++#include <mach/thread_act.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/locks.h>
++#include <mach/mach_time.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void sweet_hid_key(int key, int down);                          /* iokit/Kernel/arm/hid/SweetHID.cpp */
++extern void sweet_hid_touch(int finger, int down, int x, int y);       /* ... takes panel pixels (1440x2560) */
++extern void sweet_fb_display(int on);                                  /* iokit/Kernel/arm/SweetFramebuffer.cpp */
++extern volatile int herolte_fg_temp_dc;         /* bsd/dev/herolte_gpu.c: battery, tenths of a degree; -10000 not read */
++extern volatile int herolte_soc_temp_c;         /* ... the hottest of the SoC's TMUs, degrees; -1000 not read */
++
++void herolte_extras_start(void);                /* bsd/kern/bsd_init.c */
++void herolte_extras_display(bool off);          /* iokit/Kernel/arm/SweetFramebuffer.cpp */
++
++#ifndef HX_HOST_TEST
++static inline uint32_t
++hx_rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++hx_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++}
++
++static inline void
++hx_dsb(void)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++#endif
++
++static int hx_keys_on, hx_torch_on, hx_panel_on;       /* the boot arguments, read once by herolte_extras_start() */
++
++static void
++hx_msleep(void *event, unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline((event_t)event, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++hx_thread(thread_continue_t fn)
++{
++	thread_t th;
++
++	if (kernel_thread_start(fn, NULL, &th) != KERN_SUCCESS) {
++		return false;
++	}
++	thread_deallocate(th);
++	return true;
++}
++
++/* ---- the S2MPB02 (I2C 0x59) on HSI2C9 ------------------------------------------------------------------------------ */
++
++#define HX_HSI2C9_PA    0x13680000u
++#define HX_PERIC0_PA    0x13610000u     /* CMU_PERIC0; +0x800 bit 13: HSI2C9's gate (read only) */
++#define HX_PINS0_PA     0x136d0000u     /* pinctrl; GPD1 at +0x40, pins 4/5 = HSI2C9 (function 2) */
++#define HX_GPD1         0x40u
++#define HX_PMIC         0x59u
++
++static LCK_GRP_DECLARE(hx_lck_grp, "herolte_extras");
++static LCK_MTX_DECLARE(hx_bus_mtx, &hx_lck_grp);        /* the bus and the torch's state */
++static vm_offset_t hx_i2c, hx_pins0, hx_cmu;
++static bool hx_bus_up;
++
++static void
++hx_bus_init(void)
++{
++	hx_wr(hx_i2c, 0x00, 0x80000009u);
++	hx_wr(hx_i2c, 0x00, 0x00000009u);
++	hx_wr(hx_i2c, 0x48, 0);
++	hx_wr(hx_i2c, 0x60, 0x78787800u);
++	hx_wr(hx_i2c, 0x64, 0x3c007878u);
++	hx_wr(hx_i2c, 0x68, 0x000100f0u);
++	hx_wr(hx_i2c, 0x6c, 0x3cu);
++	hx_wr(hx_i2c, 0x08, 0xfu);
++	hx_wr(hx_i2c, 0x40, 0x80000000u);
++	hx_wr(hx_i2c, 0x20, 0);
++}
++
++static bool
++hx_message(bool receive, uint8_t *bytes, unsigned count, bool stop)
++{
++	uint32_t last = 0;
++	bool xfer_done = false;
++	unsigned done = 0;
++	hx_wr(hx_i2c, 0x24, hx_rd(hx_i2c, 0x24));
++	hx_wr(hx_i2c, 0x04, 3u | (receive ? (1u << 4) : (1u << 16)));
++	hx_wr(hx_i2c, 0x70, (uint32_t)HX_PMIC << 10);
++	hx_wr(hx_i2c, 0x00, 9u | (receive ? 0x40u : 0x80u));
++	hx_wr(hx_i2c, 0x20, 0xf80u | (receive ? 0x42u : 1u));
++	hx_wr(hx_i2c, 0x44, count | (receive ? 0x10000u : 0) | (stop ? 0x20000u : 0) | 0x80000000u);
++	for (unsigned us = 0; us < 20000; us++) {
++		uint32_t irq = hx_rd(hx_i2c, 0x24);
++		if (irq) {
++			last |= irq;
++			hx_wr(hx_i2c, 0x24, irq);
++		}
++		if (irq & 0xf00u) {
++			break;
++		}
++		if (irq & 0x80u) {
++			xfer_done = true;
++		}
++		if (receive) {
++			while (done < count && ((hx_rd(hx_i2c, 0x30) >> 16) & 0x7fu)) {
++				bytes[done++] = (uint8_t)hx_rd(hx_i2c, 0x38);
++			}
++		} else {
++			while (done < count && !(hx_rd(hx_i2c, 0x30) & (1u << 7))) {
++				hx_wr(hx_i2c, 0x34, bytes[done++]);
++			}
++		}
++		if (done == count && (xfer_done || (receive && stop))) {
++			hx_wr(hx_i2c, 0x20, 0);
++			if (!stop) {
++				return true;
++			}
++			for (unsigned n = 0; n < 10000; n++) {
++				if (!(hx_rd(hx_i2c, 0x50) & (1u << 17))) {
++					return true;
++				}
++				delay(1);
++			}
++			break;
++		}
++		delay(1);
++	}
++	static unsigned errors_logged;
++	if (errors_logged++ < 8) {
++		printf("HEROLTE EXTRAS: i2c %#x %s %u/%u failed int %#x trans %#x fifo %#x\n", HX_PMIC, receive ? "rx" : "tx",
++		    done, count, last, hx_rd(hx_i2c, 0x50), hx_rd(hx_i2c, 0x30));
++	}
++	hx_wr(hx_i2c, 0x20, 0);
++	hx_bus_init();
++	return false;
++}
++
++/* all three below: hx_bus_mtx held, hx_bus_ready() true */
++static bool
++hx_pmic_read(uint8_t reg, uint8_t *v)
++{
++	for (unsigned attempt = 0; attempt < 3; attempt++) {
++		if (hx_message(false, &reg, 1, false) && hx_message(true, v, 1, true)) {
++			return true;
++		}
++		delay(500);
++	}
++	return false;
++}
++
++static bool
++hx_pmic_write(uint8_t reg, uint8_t v)
++{
++	uint8_t b[2] = { reg, v };
++	return hx_message(false, b, 2, true);
++}
++
++/* hx_bus_mtx held. The pins are looked at every time: other code rewrites GPD1's CON (the battery's and audio's pins). */
++static bool
++hx_bus_ready(void)
++{
++	if (!hx_i2c) {
++		hx_i2c = ml_io_map(HX_HSI2C9_PA, 0x1000);
++	}
++	if (!hx_pins0) {
++		hx_pins0 = ml_io_map(HX_PINS0_PA, 0x1000);
++	}
++	if (!hx_cmu) {
++		hx_cmu = ml_io_map(HX_PERIC0_PA, 0x1000);
++	}
++	if (!hx_i2c || !hx_pins0 || !hx_cmu) {
++		printf("HEROLTE EXTRAS: HSI2C9: map failed\n");
++		return false;
++	}
++	if (!(hx_rd(hx_cmu, 0x800) & (1u << 13))) {
++		printf("HEROLTE EXTRAS: HSI2C9's clock gate is off: the bus is not touched\n");
++		return false;
++	}
++	uint32_t con = hx_rd(hx_pins0, HX_GPD1);
++	bool moved = ((con >> 16) & 0xf) != 2 || ((con >> 20) & 0xf) != 2;
++	if (moved) {
++		hx_wr(hx_pins0, HX_GPD1, (hx_rd(hx_pins0, HX_GPD1) & ~(0xfu << 16)) | (2u << 16));
++		hx_wr(hx_pins0, HX_GPD1, (hx_rd(hx_pins0, HX_GPD1) & ~(0xfu << 20)) | (2u << 20));
++	}
++	if (moved || !hx_bus_up) {
++		hx_bus_init();
++		hx_bus_up = true;
++	}
++	return true;
++}
++
++/* ---- herokeys: the capacitive keys (0347, 0348) -------------------------------------------------------------------- */
++
++/*
++ * ABOV touch key IC at I2C 0x20, bit-banged on GPE5 2 (SDA) / 3 (SCL) of pinctrl@14CC0000; interrupt GPA0-0, active
++ * low; supply TOUCH_VDD_3.3V = S2MPB02 LDO16. Home and Power stay a5xelte_keys.c's: their pins are only read here, so
++ * that the keys' light comes on with them too.
++ */
++#define TK_PINS_PA      0x14cc0000u
++#define TK_ALIVE_PA     0x10580000u     /* read only: GPA0 DAT +0x04 (bit 0 the IC; 3, 4 volume; 5 Home), GPA2 DAT +0x44 (4 Power) */
++#define TK_GPE5_CON     0x20u
++#define TK_GPE5_DAT     0x24u
++#define TK_SDA          2u
++#define TK_SCL          3u
++#define TK_ADDR         0x20u
++#define TK_FINGER       9               /* a finger the panel's own 10 rarely reach */
++static vm_offset_t tk_pins, tk_alive;
++static bool tk_ok, tk_lit;
++static uint64_t tk_last_press;
++static uint32_t tk_keys_before;
++
++static void
++tk_line(unsigned pin, int high)
++{
++	uint32_t v = hx_rd(tk_pins, TK_GPE5_CON) & ~(0xfu << (4 * pin));
++	hx_wr(tk_pins, TK_GPE5_CON, high ? v : (v | (1u << (4 * pin))));  /* input (pulled up) or output, DAT bit kept 0 */
++	hx_dsb();
++	delay(5);
++	if (high && pin == TK_SCL) {
++		for (unsigned n = 0; n < 1000 && !((hx_rd(tk_pins, TK_GPE5_DAT) >> TK_SCL) & 1); n++) {
++			delay(1);
++		}
++	}
++}
++
++static int
++tk_sda(void)
++{
++	return (int)((hx_rd(tk_pins, TK_GPE5_DAT) >> TK_SDA) & 1);
++}
++
++static void
++tk_start(void)
++{
++	tk_line(TK_SDA, 1); tk_line(TK_SCL, 1); tk_line(TK_SDA, 0); tk_line(TK_SCL, 0);
++}
++
++static void
++tk_stop(void)
++{
++	tk_line(TK_SDA, 0); tk_line(TK_SCL, 1); tk_line(TK_SDA, 1);
++}
++
++static bool
++tk_out(uint8_t b)
++{
++	for (int i = 7; i >= 0; i--) {
++		tk_line(TK_SDA, (b >> i) & 1);
++		tk_line(TK_SCL, 1);
++		tk_line(TK_SCL, 0);
++	}
++	tk_line(TK_SDA, 1);
++	tk_line(TK_SCL, 1);
++	bool ack = !tk_sda();
++	tk_line(TK_SCL, 0);
++	return ack;
++}
++
++static uint8_t
++tk_in(bool ack)
++{
++	uint8_t b = 0;
++	tk_line(TK_SDA, 1);
++	for (int i = 7; i >= 0; i--) {
++		tk_line(TK_SCL, 1);
++		b = (uint8_t)(b << 1 | tk_sda());
++		tk_line(TK_SCL, 0);
++	}
++	tk_line(TK_SDA, ack ? 0 : 1);
++	tk_line(TK_SCL, 1);
++	tk_line(TK_SCL, 0);
++	tk_line(TK_SDA, 1);
++	return b;
++}
++
++static bool
++tk_read(uint8_t reg, uint8_t *v)
++{
++	tk_start();
++	bool ok = tk_out((uint8_t)(TK_ADDR << 1)) && tk_out(reg);
++	if (ok) {
++		tk_start();
++		ok = tk_out((uint8_t)(TK_ADDR << 1 | 1));
++		if (ok) {
++			*v = tk_in(false);
++		}
++	}
++	tk_stop();
++	return ok;
++}
++
++static bool
++tk_write(uint8_t reg, uint8_t v)
++{
++	tk_start();
++	bool ok = tk_out((uint8_t)(TK_ADDR << 1)) && tk_out(reg) && tk_out(v);
++	tk_stop();
++	return ok;
++}
++
++static void
++tk_light(bool on)
++{
++	if (tk_ok && tk_lit != on && tk_write(0x00, on ? 0x10 : 0x20)) {
++		tk_lit = on;
++	}
++}
++
++static void
++tk_pressed(void)
++{
++	tk_last_press = mach_absolute_time();
++	tk_light(true);
++}
++
++/* 1 switched on now, 0 it was on, -1 the PMIC does not answer. 3.3 V = 600 mV + 108 x 25 mV = 0x6c, bit 7 on. */
++static int
++tk_power(void)
++{
++	uint8_t l16 = 0, now = 0;
++	int result = -1;
++
++	lck_mtx_lock(&hx_bus_mtx);
++	if (!hx_bus_ready() || !hx_pmic_read(0x2d, &l16)) {
++		printf("HEROLTE TOUCHKEY: power: the S2MPB02 does not answer\n");
++	} else if ((l16 & 0x80) && (l16 & 0x7f) == 0x6c) {
++		printf("HEROLTE TOUCHKEY: power: TOUCH_VDD_3.3V (LDO16) already on (%#x)\n", l16);
++		result = 0;
++	} else {
++		bool ok = hx_pmic_write(0x2d, 0x80 | 0x6c);
++		(void)hx_pmic_read(0x2d, &now);
++		ok = ok && now == (0x80 | 0x6c);
++		printf("HEROLTE TOUCHKEY: power: TOUCH_VDD_3.3V (LDO16) %#x -> %#x %s\n", l16, now, ok ? "on" : "FAILED");
++		result = ok ? 1 : -1;
++	}
++	lck_mtx_unlock(&hx_bus_mtx);
++	return result;
++}
++
++/* the four hardware keys that are down, as bits */
++static uint32_t
++tk_hw_keys(void)
++{
++	uint32_t a0 = hx_rd(tk_alive, 0x04), a2 = hx_rd(tk_alive, 0x44);
++	return ((~a0 >> 3) & 7u) | (((~a2 >> 4) & 1u) << 3);
++}
++
++static bool
++tk_init(void)
++{
++	tk_pins = ml_io_map(TK_PINS_PA, 0x1000);
++	tk_alive = ml_io_map(TK_ALIVE_PA, 0x1000);
++	if (!tk_pins || !tk_alive) {
++		printf("HEROLTE TOUCHKEY: pin mapping failed\n");
++		return false;
++	}
++	uint32_t con = hx_rd(tk_pins, TK_GPE5_CON);
++	uint32_t dat = hx_rd(tk_pins, TK_GPE5_DAT);
++	/* both lines released, their DAT bits 0 so that "output" means low */
++	hx_wr(tk_pins, TK_GPE5_DAT, dat & ~((1u << TK_SDA) | (1u << TK_SCL)));
++	tk_line(TK_SDA, 1);
++	tk_line(TK_SCL, 1);
++	tk_stop();
++	/* 0348: its supply first (off under iOS), then Samsung's boot + reset delays (45 + 150 ms) */
++	int powered = tk_power();
++	hx_msleep(&tk_pins, powered > 0 ? 200 : 20);
++	uint8_t fw = 0, model = 0;
++	for (unsigned attempt = 0; attempt < 5 && !tk_ok; attempt++) {
++		tk_ok = tk_read(0x01, &fw);
++		if (!tk_ok) {
++			tk_stop();
++			hx_msleep(&tk_pins, 100);
++		}
++	}
++	if (tk_ok) {
++		(void)tk_read(0x14, &model);
++	}
++	printf("HEROLTE TOUCHKEY: GPE5 con %#x dat %#x (as found); ABOV at %#x %s: firmware %#x, model %#x\n", con, dat,
++	    TK_ADDR, tk_ok ? "answers" : "does NOT answer", fw, model);
++	if (tk_ok) {
++		tk_light(true);
++		tk_last_press = mach_absolute_time();
++		tk_keys_before = tk_hw_keys();
++	}
++	return tk_ok;
++}
++
++static void
++tk_back_swipe(void)
++{
++	/* in from the left edge (UIKit wants it within ~20 points), across to the middle in 160 ms, lifted there */
++	for (int step = 0; step <= 10; step++) {
++		sweet_hid_touch(TK_FINGER, 1, 8 + step * 90, 1280);
++		hx_msleep(&tk_pins, 16);
++	}
++	sweet_hid_touch(TK_FINGER, 0, 908, 1280);
++}
++
++static void
++tk_app_switcher(void)
++{
++	sweet_hid_key(3, 1);
++	hx_msleep(&tk_pins, 40);
++	sweet_hid_key(3, 0);
++	hx_msleep(&tk_pins, 80);
++	sweet_hid_key(3, 1);
++	hx_msleep(&tk_pins, 40);
++	sweet_hid_key(3, 0);
++}
++
++/* every 10 ms */
++static void
++tk_poll(void)
++{
++	uint32_t keys = tk_hw_keys();
++
++	if (keys & ~tk_keys_before) {
++		tk_pressed();           /* the keys' light comes on with Home, Power and the volume keys too */
++	}
++	tk_keys_before = keys;
++	if (!(hx_rd(tk_alive, 0x04) & 1u)) {          /* the key IC has news */
++		uint8_t s = 0;
++		if (tk_read(0x00, &s)) {
++			unsigned recents = s & 3u, back = (s >> 2) & 3u;    /* 2 pressed, 1 released */
++			static unsigned logged;
++			if (logged++ < 20) {
++				printf("HEROLTE TOUCHKEY: status %#x (recents %u, back %u)\n", s, recents, back);
++			}
++			if (recents == 2 || back == 2) {
++				tk_pressed();
++			}
++			if (recents == 1) {
++				tk_app_switcher();
++			}
++			if (back == 1) {
++				tk_back_swipe();
++			}
++		}
++	}
++	if (tk_lit) {
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - tk_last_press, &ns);
++		if (ns > 3000ull * NSEC_PER_MSEC) {
++			tk_light(false);
++		}
++	}
++}
++
++static void
++tk_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	if (tk_init()) {
++		for (;;) {
++			tk_poll();
++			hx_msleep(&tk_pins, 10);
++		}
++	}
++	thread_terminate(current_thread());
++}
++
++/* ---- herotorch: /dev/hakios-torch (0353) --------------------------------------------------------------------------- */
++
++/*
++ * The format is iOS 27's (Scion's hakios.s2mpb02_torch.c, and gpu/camera's torch_set()): a write is a u32, 0 to 1000
++ * thousandths; a read gives what is lit. FLED_CUR1 0x14 low nibble = torch current in 20 mA steps, 1 to 10 (200 mA);
++ * FLED_TIME1 0x15 low nibble 0xf; FLED_CTRL1 0x12: bit 3 low-voltage mode off, bits 7:6 = 11 on, 00 off.
++ */
++#define HX_TORCH_MAX_STEP       10u                     /* 200 mA */
++#define HX_TORCH_MAX_NS         (600ull * NSEC_PER_SEC)
++#define HX_BATT_MAX_DC          450                     /* 45.0 degrees */
++#define HX_SOC_MAX_C            70                      /* where the kernel's own heat steps begin (herowarm=) */
++static uint32_t torch_level;            /* lit now, 0 to 1000; hx_bus_mtx */
++static uint64_t torch_since;
++static bool torch_unsure;               /* neither the last write nor the off after it was taken */
++
++/* hx_bus_mtx held */
++static bool
++torch_apply(uint32_t level)
++{
++	uint8_t ctrl = 0, cur = 0, time = 0, now = 0;
++	unsigned step = 0;
++	bool ok;
++
++	if (!hx_bus_ready()) {
++		return false;
++	}
++	if (!hx_pmic_read(0x12, &ctrl) || !hx_pmic_read(0x14, &cur) || !hx_pmic_read(0x15, &time)) {
++		hx_bus_init();
++		printf("HEROLTE TORCH: the S2MPB02 does not answer\n");
++		return false;
++	}
++	if (level == 0) {
++		ok = hx_pmic_write(0x12, (uint8_t)(ctrl & ~0xc0u));
++	} else {
++		step = 1 + (MIN(level, 1000u) - 1) * HX_TORCH_MAX_STEP / 1000;         /* 1..10 */
++		ok = hx_pmic_write(0x14, (uint8_t)((cur & 0xf0) | step)) && hx_pmic_write(0x15, (uint8_t)((time & 0xf0) | 0x0f)) &&
++		    hx_pmic_write(0x12, (uint8_t)(((ctrl & ~0x08u) & ~0xc0u) | 0xc0u));
++	}
++	(void)hx_pmic_read(0x12, &now);
++	static unsigned logged;
++	if (logged++ < 40) {
++		printf("HEROLTE TORCH: %u of 1000 -> %s (%u x 20 mA), FLED_CTRL1 %#x -> %#x%s\n", level, step ? "on" : "off",
++		    step, ctrl, now, ok ? "" : " FAILED");
++	}
++	return ok;
++}
++
++static bool
++torch_too_hot(void)
++{
++	/* a temperature nobody has read (-10000, -1000) is below both limits */
++	return herolte_fg_temp_dc > HX_BATT_MAX_DC || herolte_soc_temp_c > HX_SOC_MAX_C;
++}
++
++static int
++torch_set(uint32_t level)
++{
++	int error = 0;
++
++	if (level > 1000) {
++		level = 1000;
++	}
++	lck_mtx_lock(&hx_bus_mtx);
++	if (level != 0 && (torch_level == 0 || torch_unsure) && torch_too_hot()) {
++		printf("HEROLTE TORCH: too hot (battery %d tenths, SoC %d C): the light stays off\n", herolte_fg_temp_dc,
++		    herolte_soc_temp_c);
++		error = EBUSY;
++	} else if (!torch_apply(level)) {
++		if (torch_apply(0)) {
++			torch_level = 0;
++			torch_unsure = false;
++		} else if (level != 0) {
++			/* it may be lit: the ten minutes count and end in more tries at off */
++			if (torch_level == 0) {
++				torch_since = mach_absolute_time();
++				torch_level = level;
++			}
++			torch_unsure = true;
++		}
++		error = EIO;
++	} else {
++		if (level != 0 && torch_level == 0) {
++			torch_since = mach_absolute_time();
++		}
++		torch_level = level;
++		torch_unsure = false;
++	}
++	lck_mtx_unlock(&hx_bus_mtx);
++	return error;
++}
++
++/* once a second: off after ten minutes */
++static void
++torch_tick(void)
++{
++	lck_mtx_lock(&hx_bus_mtx);
++	if (torch_level != 0) {
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(mach_absolute_time() - torch_since, &ns);
++		if (ns >= HX_TORCH_MAX_NS && torch_apply(0)) {
++			printf("HEROLTE TORCH: on for 10 minutes: off, until it is asked for anew\n");
++			torch_level = 0;
++		}
++	}
++	lck_mtx_unlock(&hx_bus_mtx);
++}
++
++static int
++torch_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
++{
++	return 0;
++}
++
++static int
++torch_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
++{
++	return 0;
++}
++
++static int
++torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	uint32_t level = 0;
++
++	if (uio_resid(uio) < (user_ssize_t)sizeof(level)) {
++		return EINVAL;
++	}
++	int error = uiomove((caddr_t)&level, (int)sizeof(level), uio);
++	return error ? error : torch_set(level);
++}
++
++static int
++torch_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	uint32_t level = torch_level;
++
++	return uiomove((caddr_t)&level, (int)sizeof(level), uio);
++}
++
++static const struct cdevsw torch_cdevsw = {
++	.d_open = torch_open, .d_close = torch_close, .d_read = torch_read, .d_write = torch_write,
++	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
++	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
++};
++
++static void
++torch_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	for (;;) {
++		hx_msleep(&torch_level, 1000);
++		torch_tick();
++	}
++}
++
++static void
++torch_start(void)
++{
++	uint8_t ctrl = 0;
++
++	/* a light left on by the run before (if the PMIC kept its registers over the restart) goes off */
++	lck_mtx_lock(&hx_bus_mtx);
++	if (hx_bus_ready() && hx_pmic_read(0x12, &ctrl) && (ctrl & 0xc0u)) {
++		printf("HEROLTE TORCH: found lit (FLED_CTRL1 %#x): off\n", ctrl);
++		(void)hx_pmic_write(0x12, (uint8_t)(ctrl & ~0xc0u));
++	}
++	lck_mtx_unlock(&hx_bus_mtx);
++	/* without the thread there is no automatic off, so no node either */
++	if (!hx_thread(torch_thread)) {
++		printf("HEROLTE TORCH: no thread: no /dev/hakios-torch\n");
++		return;
++	}
++	int major = cdevsw_add(-1, &torch_cdevsw);
++	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-torch") == NULL) {
++		printf("HEROLTE TORCH: no /dev/hakios-torch\n");
++		return;
++	}
++	printf("HEROLTE TORCH: /dev/hakios-torch made (major %d)\n", major);
++}
++
++/* ---- heropanel: the panel asleep with the screen off (0359) -------------------------------------------------------- */
++
++/*
++ * As Samsung's s6e3ha3_wqhd_exit / _init: DISPLAY_OFF (DCS 0x28), SLEEP_IN (0x10), 120 ms; back: SLEEP_OUT (0x11),
++ * 120 ms, DISPLAY_ON (0x29), as DCS short writes through DSIM0. The rails stay on. Asleep 700 ms after "off" (after the
++ * fade), if still off; "on" waits (up to 500 ms) until the panel is awake.
++ */
++#define HX_DSIM_PA      0x13900000u
++static volatile int hp_want_off, hp_asleep, hp_busy;    /* hp_busy: between deciding to sleep and being asleep */
++static vm_offset_t hp_dsim;
++
++static bool
++hp_dcs(uint8_t cmd)
++{
++	hx_wr(hp_dsim, 0x34, 1u << 28);                          /* INTSRC: SFR_PH_FIFO_EMPTY cleared */
++	hx_wr(hp_dsim, 0x3c, 0x05u | ((uint32_t)cmd << 8));      /* DCS short write, no parameter */
++	for (unsigned us = 0; us < 50000; us += 50) {
++		if (hx_rd(hp_dsim, 0x4c) & (1u << 10)) {
++			return true;
++		}
++		delay(50);
++	}
++	printf("HEROLTE PANEL: DCS %#x not sent in 50 ms (FIFOCTRL %#x)\n", cmd, hx_rd(hp_dsim, 0x4c));
++	return false;
++}
++
++/* what there is to do now */
++static void
++hp_step(void)
++{
++	if (__atomic_load_n(&hp_want_off, __ATOMIC_SEQ_CST) && !hp_asleep) {
++		delay_for_interval(700, NSEC_PER_MSEC);
++		__atomic_store_n(&hp_busy, 1, __ATOMIC_SEQ_CST);         /* before the last look at hp_want_off */
++		if (__atomic_load_n(&hp_want_off, __ATOMIC_SEQ_CST)) {
++			bool a = hp_dcs(0x28), b = hp_dcs(0x10);
++			delay_for_interval(120, NSEC_PER_MSEC);
++			__atomic_store_n(&hp_asleep, 1, __ATOMIC_SEQ_CST);
++			printf("HEROLTE PANEL: asleep (display off %s, sleep in %s)\n", a ? "ok" : "FAILED", b ? "ok" : "FAILED");
++		}
++		__atomic_store_n(&hp_busy, 0, __ATOMIC_SEQ_CST);
++		thread_wakeup((event_t)&hp_asleep);
++	} else if (!__atomic_load_n(&hp_want_off, __ATOMIC_SEQ_CST) && hp_asleep) {
++		bool a = hp_dcs(0x11);
++		delay_for_interval(120, NSEC_PER_MSEC);
++		bool b = hp_dcs(0x29);
++		__atomic_store_n(&hp_asleep, 0, __ATOMIC_SEQ_CST);
++		thread_wakeup((event_t)&hp_asleep);
++		printf("HEROLTE PANEL: awake (sleep out %s, display on %s)\n", a ? "ok" : "FAILED", b ? "ok" : "FAILED");
++	}
++}
++
++static void
++hp_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	for (;;) {
++		assert_wait_timeout((event_t)&hp_want_off, THREAD_UNINT, 1000, NSEC_PER_MSEC);
++		if (hp_want_off != hp_asleep) {
++			thread_wakeup((event_t)&hp_want_off);   /* changed meanwhile: don't sleep (no clear_wait in BSD) */
++		}
++		thread_block(THREAD_CONTINUE_NULL);
++		hp_step();
++	}
++}
++
++static bool
++panel_start(void)
++{
++	hp_dsim = ml_io_map(HX_DSIM_PA, 0x1000);
++	if (!hp_dsim || !hx_thread(hp_thread)) {
++		printf("HEROLTE PANEL: no DSIM mapping or thread: the panel stays awake\n");
++		return false;
++	}
++	return true;
++}
++
++/*
++ * The display goes off or comes on (SweetFramebuffer.cpp, both ways in). May sleep; not called with a lock held.
++ * Nothing before herolte_extras_start(), or without heropanel=1.
++ */
++void
++herolte_extras_display(bool off)
++{
++	if (!__atomic_load_n(&hx_panel_on, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	__atomic_store_n(&hp_want_off, off ? 1 : 0, __ATOMIC_SEQ_CST);
++	thread_wakeup((event_t)&hp_want_off);
++	for (unsigned ms = 0; !off && ms < 500; ms += 20) {
++		if (!__atomic_load_n(&hp_asleep, __ATOMIC_SEQ_CST) && !__atomic_load_n(&hp_busy, __ATOMIC_SEQ_CST)) {
++			break;
++		}
++		assert_wait_timeout((event_t)&hp_asleep, THREAD_UNINT, 20, NSEC_PER_MSEC);
++		if (!hp_asleep && !hp_busy) {
++			thread_wakeup((event_t)&hp_asleep);
++		}
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++/*
++ * kern.sweet_display, "0" or "1": how iOS 27's SpringBoard (m.dylib, Scion's sbwall.m) says the display is off or on; its
++ * request through the framebuffer's RequestPowerChange may never come. The S8+'s patch makes this only for STARLTE. Here
++ * it does nothing without heropanel=1. Writable by anyone, as there: SpringBoard is not root.
++ */
++static int
++sweet_display_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	int on = 1, error = req->newptr == USER_ADDR_NULL ? 0 : SYSCTL_IN(req, &on, sizeof(on));
++
++	if (error == 0 && req->newptr != USER_ADDR_NULL && __atomic_load_n(&hx_panel_on, __ATOMIC_ACQUIRE)) {
++		sweet_fb_display(on);
++	}
++	return error;
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_display, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
++    sweet_display_sysctl, "I", "the display on (1) or off (0)");
++
++/* ---- the start ----------------------------------------------------------------------------------------------------- */
++
++static bool
++hx_arg(const char *name)
++{
++	int v = 0;
++
++	return PE_parse_boot_argn(name, &v, sizeof(v)) && v != 0;
++}
++
++/* from bsdinit_task(): devfs is there, launchd is not yet */
++void
++herolte_extras_start(void)
++{
++	static bool started;
++
++	if (started) {
++		return;
++	}
++	started = true;
++	hx_keys_on = hx_arg("herokeys");
++	hx_torch_on = hx_arg("herotorch");
++	printf("HEROLTE EXTRAS: herokeys=%d herotorch=%d heropanel=%d\n", hx_keys_on, hx_torch_on, hx_arg("heropanel"));
++	if (hx_torch_on) {
++		torch_start();
++	}
++	if (hx_keys_on && !hx_thread(tk_thread)) {
++		printf("HEROLTE TOUCHKEY: no thread\n");
++	}
++	if (hx_arg("heropanel") && panel_start()) {
++		__atomic_store_n(&hx_panel_on, 1, __ATOMIC_RELEASE);
++	}
++}
++#endif /* HEROLTE, not STARLTE */
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 2fca4c0..5b97532 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -2613,6 +2613,7 @@ hg_cpu_up(void)
+ static vm_offset_t hp_pmu;              /* mapped by the power thread at boot: nothing is mapped this late */
+ volatile uint64_t herolte_screen_off_at;        /* mach time the display went off; 0 while it is on */
+ volatile int herolte_fg_temp_dc = -10000;       /* the battery, tenths of a degree; -10000 not read */
++volatile int herolte_soc_temp_c = -1000;        /* the hottest TMU, degrees; -1000 not read (herolte_extras.c) */
+ 
+ static const uint32_t hp_tmu_pa[] = { 0x10060000u, 0x10064000u, 0x10068000u, 0x1006c000u };   /* MNGS, APOLLO, GPU, ISP */
+ 
+@@ -2759,6 +2760,7 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+ 			}
+ 		}
+ 		seen_max = top > seen_max ? top : seen_max;
++		herolte_soc_temp_c = top;
+ 		if (top > -1000) {
+ 			crit_n = top >= (int)crit ? crit_n + 1 : 0;
+ 			if (crit_n >= 3) {
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index ffe7d9c..d118bc5 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1266,6 +1266,9 @@
+ 	/* Galaxy S7: files from the USERDATA drop zone, before launchd (bsd/dev/herolte_drop.c). */
+ 	extern void herolte_drop_apply(void);
+ 	herolte_drop_apply();
++	/* capacitive keys, torch, panel sleep, each by its boot-arg (bsd/dev/herolte_extras.c) */
++	extern void herolte_extras_start(void);
++	herolte_extras_start();
+ #endif
+ 
+ 	load_init_program(p);
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index b76fd1f..d991a6e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -68,6 +68,9 @@ extern "C" uint64_t a5xelte_power_pressed_at;   /* bsd/dev/a5xelte_keys.c */
+ /* for a5xelte_keys.c's waker: frames with a picture so far; when CoreAnimation last asked for "off" (0: it is on) */
+ extern "C" uint32_t sweet_fb_pictures;
+ extern "C" uint64_t sweet_fb_off_at;
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) && !defined(ARM64_BOARD_CONFIG_STARLTE)
++extern "C" void herolte_extras_display(bool off);     /* bsd/dev/herolte_extras.c (heropanel=1) */
++#endif
+ uint32_t sweet_fb_pictures;
+ uint64_t sweet_fb_off_at;
+ #endif
+@@ -3341,6 +3344,10 @@ class IOMobileFramebufferUserClient : public IOUserClient {
+ 				}
+ 				IOLog("A5XELTE FB: display-off after Power press\n");
+ 			}
++#endif
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) && !defined(ARM64_BOARD_CONFIG_STARLTE)
++			/* the panel asleep or awake; "on" returns when it is awake, before a frame is drawn */
++			herolte_extras_display(off);
+ #endif
+ 			sweet_fb_last = fFB;
+ 			IOLockLock(fFB->fLock);
+@@ -3512,6 +3519,9 @@ sweet_fb_display(int on)
+ 	if (fb == nullptr) {
+ 		return;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) && !defined(ARM64_BOARD_CONFIG_STARLTE)
++	herolte_extras_display(off);
++#endif
+ 	IOLockLock(fb->fLock);
+ 	if (off != fb->fPowerOff) {
+ 		fb->fPowerOff = off;
