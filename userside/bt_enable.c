@@ -7,7 +7,7 @@
  * disabled.plist where it switches a job off). The files as they were are kept once in /private/var/herolte/backup/.
  *   autorun-bt          only with herobt=1 on the boot line; writes only when something has to change
  *   autorun-bt undo     the kept files put back
- * Then, once a start, iOS's own litter is cleared (clean27.c).
+ * Then, once a start, iOS's own litter is cleared (clean27.c), and new web apps are put on the home screen (clips27.c).
  * NOT RUN ON A PHONE.
  */
 #include <CoreFoundation/CoreFoundation.h>
@@ -184,6 +184,7 @@ undo(void)
 }
 
 extern void clean27(void);              /* clean27.c */
+extern void clips27(void);              /* clips27.c */
 
 static int
 jobs_on(int argc, char **argv)
@@ -257,6 +258,7 @@ main(int argc, char **argv)
 	fflush(stdout);
 	if (argc == 1) {
 		sleep(60);              /* the home screen first */
+		clips27();
 		clean27();
 	}
 	return ret;

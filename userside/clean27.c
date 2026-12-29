@@ -22,14 +22,14 @@
 
 static const struct litter {
 	const char *path;
-	bool old_only;                  /* only what is older than this start */
+	int days;                       /* only what is so many days older than this start; -1: all */
 } litter[] = {
-	{ "/private/var/dirs_cleaner", false },                         /* temporary folders of earlier starts, set aside to be deleted */
-	{ "/private/var/db/diagnostics/Persist", true },                /* os_log's files */
-	{ "/private/var/db/diagnostics/Special", true },
-	{ "/private/var/db/diagnostics/Signpost", true },
-	{ "/private/var/db/diagnostics/HighVolume", true },
-	{ "/private/var/MobileAsset/AssetsV2/downloadDir", true },      /* downloads that did not finish */
+	{ "/private/var/dirs_cleaner", -1 },                         /* temporary folders of earlier starts, set aside to be deleted */
+	{ "/private/var/db/diagnostics/Persist", 0 },                /* os_log's files */
+	{ "/private/var/db/diagnostics/Special", 0 },
+	{ "/private/var/db/diagnostics/Signpost", 0 },
+	{ "/private/var/db/diagnostics/HighVolume", 0 },
+	{ "/private/var/MobileAsset/AssetsV2/downloadDir", 7 },         /* downloads that did not finish (iOS goes on with newer ones) */
 };
 
 static struct {
@@ -122,7 +122,7 @@ clean27(void)
 			close(fd);
 			continue;
 		}
-		(void)empty_folder(fd, st.st_dev, litter[i].old_only ? boot.tv_sec : 0, 0);
+		(void)empty_folder(fd, st.st_dev, litter[i].days < 0 ? 0 : boot.tv_sec - litter[i].days * 86400, 0);
 		printf("clean27: %s: %u files and %u folders gone, %llu MB; %u in use kept, %u not removed\n", litter[i].path,
 		    did.files, did.folders, did.bytes / 1000000, did.kept, did.failed);
 	}
