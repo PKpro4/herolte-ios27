@@ -201,6 +201,11 @@ once("""				bt_host_learn(h, op, e + 7, 64);
 				}
 """)
 host.write_text(t)
+# the camera's preview: every picture is turned and scaled by the CPU
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from m2m_fast import fast
+core = scion / 'drivers/media/m2m/hakios.m2m_core.h'
+core.write_text(fast(core.read_text()))
 lst.write_text('\n'.join(out) + '\n')
 stage = scion / 'xnu/stage/90_s7.sh'
 stage.write_text('#!/bin/bash\nset -euo pipefail\n' + ''.join(
