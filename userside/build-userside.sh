@@ -22,7 +22,8 @@ $CC $DY -install_name /private/var/herolte/lib/bt.dylib -framework CoreFoundatio
 	-o "$OUT/lib/bt.dylib" "$HERE/bt27user.c"
 $CC $DY -install_name /private/var/herolte/lib/g.dylib -framework CoreFoundation -lobjc \
 	-o "$OUT/lib/g.dylib" "$HERE/guard27.c" "$HERE/display27.c"
-$CC -framework CoreFoundation -o "$OUT/autorun-bt" "$HERE/bt_enable.c"
+$CC -framework CoreFoundation -o "$OUT/autorun-bt" "$HERE/bt_enable.c" "$HERE/clean27.c"
+$CC -o "$OUT/appstore27" "$HERE/appstore27.c" -lz
 # Scion's sound plug-in (speaker, vibration, volume): made for ARMv8.0, then labelled arm64e, or iOS 27's audio server passes it over
 D="$OUT/audio/HakiosAudio.driver"; mkdir -p "$D"
 $CC -bundle -framework CoreFoundation -I "$SC/userland/src" -o "$OUT/plain" "$SC/userland/src/audio_plugin.c"
@@ -33,13 +34,14 @@ cp "$SC"/tools/ios27/audio-bt/bluetool/N104AP.boot.script "$SC"/tools/ios27/audi
 
 codesign -s - -f "$OUT/lib/t.dylib" "$OUT/lib/g.dylib" "$OUT/lib/bt.dylib"
 codesign -s - -f -i com.herolte.autorun-bt "$OUT/autorun-bt"
+codesign -s - -f -i com.herolte.appstore27 "$OUT/appstore27"
 codesign -s - -f "$D"
 codesign -v "$D"
 [ "$(lipo -archs "$D/HakiosAudio")" = arm64e ]
 xcrun dyld_info -fixups "$D/HakiosAudio" | tail -n +2 | awk 'END { exit NR < 40 }'
-for f in "$OUT/lib/c.dylib" "$OUT/lib/t.dylib" "$OUT/lib/g.dylib" "$OUT/lib/bt.dylib" "$OUT/autorun-bt"; do
+for f in "$OUT/lib/c.dylib" "$OUT/lib/t.dylib" "$OUT/lib/g.dylib" "$OUT/lib/bt.dylib" "$OUT/autorun-bt" "$OUT/appstore27"; do
 	[ "$(lipo -archs "$f")" = arm64 ] || { echo "$f is not plain arm64: $(lipo -archs "$f")" >&2; exit 1; }
 	codesign -v "$f"
 done
-bash "$HERE/check-armv8.sh" "$OUT/lib/c.dylib" "$OUT/lib/t.dylib" "$OUT/lib/g.dylib" "$OUT/lib/bt.dylib" "$OUT/autorun-bt"
+bash "$HERE/check-armv8.sh" "$OUT/lib/c.dylib" "$OUT/lib/t.dylib" "$OUT/lib/g.dylib" "$OUT/lib/bt.dylib" "$OUT/autorun-bt" "$OUT/appstore27"
 (cd "$OUT" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs shasum -a 256 > SHA256SUMS && cat SHA256SUMS)

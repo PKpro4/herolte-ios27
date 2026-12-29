@@ -7,6 +7,7 @@
  * disabled.plist where it switches a job off). The files as they were are kept once in /private/var/herolte/backup/.
  *   autorun-bt          only with herobt=1 on the boot line; writes only when something has to change
  *   autorun-bt undo     the kept files put back
+ * Then, once a start, iOS's own litter is cleared (clean27.c).
  * NOT RUN ON A PHONE.
  */
 #include <CoreFoundation/CoreFoundation.h>
@@ -182,8 +183,10 @@ undo(void)
 	return failed != 0;
 }
 
-int
-main(int argc, char **argv)
+extern void clean27(void);              /* clean27.c */
+
+static int
+jobs_on(int argc, char **argv)
 {
 	static const char *const names[] = { "com.apple.bluetoothd", "com.apple.BlueTool" };
 	CFMutableDictionaryRef main_plist, off_plist, overrides, jobs, off;
@@ -244,4 +247,17 @@ main(int argc, char **argv)
 	sync();
 	printf("autorun-bt: %s\n", main_changed || over_changed ? "jobs changed: they start from the next boot" : "nothing to change");
 	return 0;
+}
+
+int
+main(int argc, char **argv)
+{
+	int ret = jobs_on(argc, argv);
+
+	fflush(stdout);
+	if (argc == 1) {
+		sleep(60);              /* the home screen first */
+		clean27();
+	}
+	return ret;
 }
