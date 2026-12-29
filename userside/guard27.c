@@ -23,6 +23,8 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <libkern/OSCacheControl.h>
+#include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <notify.h>
 #include <objc/message.h>
@@ -621,6 +623,61 @@ tour(void *context)
 	return NULL;
 }
 
+/* ---- the time a widget has ---- */
+
+/*
+ * chronod ends a widget's program that has not answered in 10, 20 or 30 s. With a dozen of them after a start, on this phone's
+ * processors, none has: each was ended and started again, over and over, at a whole core's cost (S7's logs of 29 December
+ * 2026: Weather's eight times in five minutes). WidgetKit's function that says the time answers 3 minutes more. Only if its code is the one
+ * of iOS 27.2.1 (24B156); this program's own copy of the page is written, nobody else's.
+ */
+#define WIDGET_TIME_AT  0x1a82d4u
+
+static void
+widgets_have_time(void)
+{
+	static const uint32_t was[] = { 0xf9400288, 0x39402289, 0x7100053f, 0x5400012d, 0x7100093f, 0x54000240, 0x71000d3f, 0x54000281,
+		0x9e620100, 0x1e649001, 0x1e610800, 0xd65f03c0, 0x9e620100, 0x1e629001, 0x1e612801, 0x1e649002, 0x1e626821, 0x1e622800,
+		0x1e669002, 0x1e626800, 0x7100013f, 0x1e600c20, 0xd65f03c0, 0x9e620100, 0x1e67d001, 0x1e610800, 0xd65f03c0 };
+	static const uint32_t now[] = {
+		0xf9400288,     /* ldr x8, [x20]          how many are asked for */
+		0x39402289,     /* ldrb w9, [x20, #8]     of what */
+		0x71000d3f,     /* cmp w9, #3 */
+		0x54000308,     /* b.hi 1f                the ones that count nothing: as before, from its table */
+		0x9e620100,     /* scvtf d0, x8 */
+		0x1e67d001,     /* fmov d1, #30.0 */
+		0x1e610800,     /* fmul d0, d0, d1 */
+		0x52801689,     /* mov w9, #180 */
+		0x1e620121,     /* scvtf d1, w9 */
+		0x1e612800,     /* fadd d0, d0, d1 */
+		0xd65f03c0,     /* ret */
+	};
+	const char *how = "no WidgetKit";
+
+	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+		const char *name = _dyld_get_image_name(i);
+
+		if (name == NULL || strcmp(name, "/System/Library/Frameworks/WidgetKit.framework/WidgetKit") != 0) {
+			continue;
+		}
+		uint32_t *at = (uint32_t *)((uintptr_t)_dyld_get_image_header(i) + WIDGET_TIME_AT);
+		const vm_address_t page = (vm_address_t)at & ~(vm_address_t)(vm_page_size - 1);
+
+		if (page != (((vm_address_t)at + sizeof(now)) & ~(vm_address_t)(vm_page_size - 1)) || memcmp(at, was, sizeof(was)) != 0) {
+			how = "another WidgetKit: left as it is";
+		} else if (vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+			how = "its code cannot be written";
+		} else {
+			memcpy(at, now, sizeof(now));
+			sys_icache_invalidate(at, sizeof(now));
+			how = vm_protect(mach_task_self(), page, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE) == KERN_SUCCESS ?
+			    "3 minutes more" : "written, but not to be run";
+		}
+		break;
+	}
+	say("widgets' time: %s", how);
+}
+
 __attribute__((constructor)) static void
 guard_init(void)
 {
@@ -642,6 +699,7 @@ guard_init(void)
 	}
 	if (!strcmp(getprogname(), "chronod")) {
 		stacks_when_asked(0);
+		widgets_have_time();
 	}
 	int wanted = open("/private/var/herolte/sample", O_RDONLY | O_CLOEXEC);
 	char yes = '0';
