@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-26-intel, macos-15-intel]
+        runner: [macos-26-intel]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
@@ -41,7 +41,7 @@ jobs:
           get() { git init -q "$1"; git -C "$1" fetch -q --depth 1 "$2" "$3"; git -C "$1" checkout -q FETCH_HEAD; test "$(git -C "$1" rev-parse HEAD)" = "$3"; }
           get scion https://github.com/Scion-Project/scion-kernel.git "$SCION_SHA"
           get s8plus https://github.com/Cypsix/s8plus-ios.git "$S8PLUS_SHA"
-          python3 xnu/ios27/prep.py scion s8plus xnu/ios27/s7-ios27.patch xnu/ios27/s7-extras.patch
+          python3 xnu/ios27/prep.py scion s8plus xnu/ios27/s7-ios27.patch xnu/ios27/s7-extras.patch xnu/ios27/s7-camera.patch
 
       - name: Tools
         run: |
