@@ -5,18 +5,25 @@
  * dasd ends itself at every start on the Galaxy S7: +[NSURL fileURLWithPath:] raises on a nil path (S7's logs of
  * 29 December 2026). Here a nil path is answered with an address under /private/var/tmp that is not there, and its callers
  * are said, so that the place can be named. An uncaught Objective-C exception's name, reason and callers are said too.
+ *
+ * In SpringBoard, only when /private/var/herolte/tour is there (test packages): the phone shows itself around, for a test
+ * nobody watches. One step a line, SECONDS after SpringBoard's start and what to do: unlock, open BUNDLE, cc, uncc,
+ * bright 0..100, buzz, sound N.
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define NOWHERE CFSTR("/private/var/tmp/herolte-no-path")
@@ -147,9 +154,127 @@ replace(Class c, const char *selector, IMP with)
 	return m != NULL ? (void *)method_setImplementation(m, with) : NULL;
 }
 
+/* ---- the tour ---- */
+
+#define TOUR "/private/var/herolte/tour"
+
+struct step { double at; char what[16], arg[80]; };
+
+static id
+shared(const char *class_name, const char *selector)
+{
+	Class c = objc_getClass(class_name);
+	SEL sel = sel_registerName(selector);
+
+	return c != Nil && class_getClassMethod(c, sel) != NULL ? ((id (*)(Class, SEL))objc_msgSend)(c, sel) : nil;
+}
+
+static bool
+answers(id object, const char *selector)
+{
+	return object != nil && class_respondsToSelector(object_getClass(object), sel_registerName(selector));
+}
+
+static void *
+symbol(const char *library, const char *name)
+{
+	void *l = dlopen(library, RTLD_NOW);
+
+	return l != NULL ? dlsym(l, name) : NULL;
+}
+
+static void
+tour_step(void *context)
+{
+	struct step *s = context;
+	const char *how = "no such step";
+
+	if (!strcmp(s->what, "unlock")) {
+		id m = shared("SBLockScreenManager", "sharedInstance");
+		how = "no way in";
+		if (answers(m, "unlockUIFromSource:withOptions:")) {
+			((void (*)(id, SEL, int, id))objc_msgSend)(m, sel_registerName("unlockUIFromSource:withOptions:"), 2, nil);
+			how = "asked";
+		}
+	} else if (!strcmp(s->what, "open")) {
+		id w = shared("LSApplicationWorkspace", "defaultWorkspace");
+		how = "no workspace";
+		if (answers(w, "openApplicationWithBundleID:")) {
+			CFStringRef name = CFStringCreateWithCString(NULL, s->arg, kCFStringEncodingUTF8);
+			how = ((BOOL (*)(id, SEL, id))objc_msgSend)(w, sel_registerName("openApplicationWithBundleID:"), (id)name) ? "yes" : "NO";
+			CFRelease(name);
+		}
+	} else if (!strcmp(s->what, "cc") || !strcmp(s->what, "uncc")) {
+		id c = shared("SBControlCenterController", "sharedInstance");
+		const char *sel = s->what[0] == 'c' ? "presentAnimated:" : "dismissAnimated:";
+		how = "no controller";
+		if (answers(c, sel)) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(c, sel_registerName(sel), YES);
+			how = "asked";
+		}
+	} else if (!strcmp(s->what, "bright")) {
+		void (*set)(float, int) = (void (*)(float, int))symbol("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices",
+		    "BKSDisplayBrightnessSet");
+		how = "no BKSDisplayBrightnessSet";
+		if (set != NULL) {
+			set((float)atof(s->arg) / 100.0f, 1);
+			how = "asked";
+		}
+	} else if (!strcmp(s->what, "buzz") || !strcmp(s->what, "sound")) {
+		void (*play)(uint32_t) = (void (*)(uint32_t))symbol("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox",
+		    "AudioServicesPlaySystemSound");
+		how = "no AudioToolbox";
+		if (play != NULL) {
+			play(s->what[0] == 'b' ? 4095 : (uint32_t)atoi(s->arg));
+			how = "asked";
+		}
+	}
+	say("tour: %.0f s: %s %s: %s", s->at, s->what, s->arg, how);
+	free(s);
+}
+
+static void *
+tour(void *context)
+{
+	FILE *f = context;
+	struct timespec t0, now;
+	char line[160];
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	while (fgets(line, sizeof(line), f) != NULL) {
+		struct step *s = calloc(1, sizeof(*s));
+		if (s == NULL) {
+			break;
+		}
+		if (sscanf(line, "%lf %15s %79s", &s->at, s->what, s->arg) < 2) {
+			free(s);
+			continue;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		const double left = s->at - ((double)(now.tv_sec - t0.tv_sec) + (double)(now.tv_nsec - t0.tv_nsec) / 1e9);
+		if (left > 0 && left < 3600) {
+			usleep((useconds_t)(left * 1e6));
+		}
+		dispatch_async_f(dispatch_get_main_queue(), s, tour_step);
+	}
+	fclose(f);
+	return NULL;
+}
+
 __attribute__((constructor)) static void
 guard_init(void)
 {
+	if (!strcmp(getprogname(), "SpringBoard")) {
+		FILE *f = fopen(TOUR, "r");
+		pthread_t thread;
+
+		o_uncaught = objc_setUncaughtExceptionHandler(uncaught);
+		if (f != NULL && pthread_create(&thread, NULL, tour, f) == 0) {
+			pthread_detach(thread);
+			say("the tour begins");
+		}
+		return;
+	}
 	Class url = objc_getClass("NSURL");
 
 	o_uncaught = objc_setUncaughtExceptionHandler(uncaught);
