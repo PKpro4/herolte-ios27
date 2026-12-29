@@ -15,8 +15,8 @@
  * start whose screen stayed as it was, with nothing running. /private/var/herolte/no-restart: only say it. With the first
  * such report all threads of SpringBoard are said, and those of chronod (the widgets' server, where SpringBoard's start waited).
  *
- * In any other program, only when /private/var/herolte/sample says 1 (test packages): its busy threads, 6, 12 and 20 s after
- * its start.
+ * In any other program, only when /private/var/herolte/sample says 1 (test packages): its busy threads, 6 and 12 s after
+ * its start, and all of them at 20 s.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
@@ -275,7 +275,7 @@ sample(void *context)
 	sleep(6);
 	say_threads("12 s after the start", 50);
 	sleep(8);
-	say_threads("20 s after the start", 50);
+	say_threads("20 s after the start", 0);
 	return NULL;
 }
 
