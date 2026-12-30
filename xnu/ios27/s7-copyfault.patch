@@ -1,0 +1,58 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 6764792..643b937 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -2676,6 +2676,41 @@ handle_kernel_guard_object_fault(vm_offset_t fault_addr, thread_t thread)
+ 	}
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++/*
++ * A copy from or to user memory that failed with KERN_FAILURE: vm_fault() was not asked, or refused, because the copy ran
++ * with interrupts, preemption or faults off, and the page was not in. locationd's write() of a page not read yet fails so
++ * (EFAULT), and it dies of the exception. Says which of them it was and who copied.
++ */
++extern void proc_selfname(char *buf, int size);
++
++static void
++herolte_copyio_who(arm_saved_state_t *state, thread_t thread)
++{
++	char name[32] = "";
++	uint64_t from[10] = { 0 };
++	const uint64_t low = (uint64_t)thread->kernel_stack, high = low + kernel_stack_size;
++	uint64_t fp = get_saved_state_fp(state);
++
++	for (unsigned i = 0; i < 10 && low != 0 && fp >= low && fp + 16 <= high && (fp & 15) == 0; i++) {
++		const uint64_t next = ((const uint64_t *)fp)[0];
++
++		from[i] = (uint64_t)VM_KERNEL_UNSLIDE(((const uint64_t *)fp)[1]);
++		if (next <= fp) {
++			break;
++		}
++		fp = next;
++	}
++	proc_selfname(name, sizeof(name));
++	printf("HEROLTE COPYIO: %s: interrupts %s, preemption level %d, faults %s; pc 0x%llx lr 0x%llx from 0x%llx 0x%llx 0x%llx "
++	    "0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n", name,
++	    SPSR_INTERRUPTS_ENABLED(get_saved_state_cpsr(state)) ? "on" : "OFF", get_preemption_level(),
++	    thread->th_vm_faults_disabled ? "OFF" : "on", (uint64_t)VM_KERNEL_UNSLIDE(get_saved_state_pc(state)),
++	    (uint64_t)VM_KERNEL_UNSLIDE(get_saved_state_lr(state)), from[0], from[1], from[2], from[3], from[4], from[5], from[6],
++	    from[7], from[8], from[9]);
++}
++#endif
++
+ static void
+ handle_kernel_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_addr,
+     fault_status_t fault_code, vm_prot_t fault_type, expected_fault_handler_t expected_fault_handler)
+@@ -2844,6 +2879,11 @@ handle_kernel_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_ad
+ 				    -1
+ #endif
+ 				    );
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++				if (result == KERN_FAILURE) {
++					herolte_copyio_who(state, thread);
++				}
++#endif
+ 			}
+ 		}
+ #endif
