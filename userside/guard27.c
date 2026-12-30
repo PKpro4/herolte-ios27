@@ -612,6 +612,10 @@ tour_step(void *context)
 		how = "no volume control";
 		if (answers(v, sel)) {
 			((void (*)(id, SEL))objc_msgSend)(v, sel_registerName(sel));
+			/* the key is let go again, or iOS takes it for held down and keeps its bar on the screen */
+			if (answers(v, "cancelVolumeEvent")) {
+				((void (*)(id, SEL))objc_msgSend)(v, sel_registerName("cancelVolumeEvent"));
+			}
 			how = "asked";
 		}
 	} else if (!strcmp(s->what, "bright")) {

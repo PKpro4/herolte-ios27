@@ -2530,10 +2530,18 @@ index 5bfa80b..38cfef3 100644
     }
     memcpy(d.buffers, e->bind[0], sizeof(d.buffers));
 diff --git a/native-metal/src/mesa/air_function.c b/native-metal/src/mesa/air_function.c
-index b9468df..5120d8f 100644
+index b9468df..d02ea81 100644
 --- a/native-metal/src/mesa/air_function.c
 +++ b/native-metal/src/mesa/air_function.c
-@@ -69,7 +69,9 @@ mm_air_function_samplers(const struct mm_air_function *fn, uint32_t *api, uint32
+@@ -4,6 +4,7 @@
+ #include <string.h>
+ 
+ #include "mesa/air_function.h"
++#include "mesa/shader_cache.h"
+ #include "mm_log.h"
+ #include "mm_pass.h"
+ 
+@@ -69,7 +70,9 @@ mm_air_function_samplers(const struct mm_air_function *fn, uint32_t *api, uint32
           continue;
        }
        const struct air_sampler_state *a = &r->sampler;
@@ -2544,7 +2552,7 @@ index b9468df..5120d8f 100644
                  a->mip_filter <= AIR_SAMPLER_MIP_LINEAR && a->compare_func < ARRAY_SIZE(compare) &&
                  a->border_color <= 2;
        for (unsigned c = 0; c < 3; c++)
-@@ -82,7 +84,7 @@ mm_air_function_samplers(const struct mm_air_function *fn, uint32_t *api, uint32
+@@ -82,7 +85,7 @@ mm_air_function_samplers(const struct mm_air_function *fn, uint32_t *api, uint32
        }
        *own |= 1u << r->index;
        states[r->index] = (struct mm_own_sampler){
@@ -2553,6 +2561,287 @@ index b9468df..5120d8f 100644
           .address = {address[a->address[0]], address[a->address[1]], address[a->address[2]]},
           .compare = compare[a->compare_func], .max_anisotropy = a->max_anisotropy ? a->max_anisotropy : 1,
           .border_color = a->border_color, .lod_min = _mesa_half_to_float(a->lod_min),
+@@ -167,8 +170,194 @@ mm_air_library_name(const struct mm_air_library *l, unsigned i)
+    return i < l->count ? l->names[i] : NULL;
+ }
+ 
+-struct mm_air_function *
+-mm_air_function_new(const struct mm_air_library *l, const char *name)
++/* ---- a function's record -------------------------------------------------------------------------------------
++ * Reading a function's interface, its constants and the hash of the values it is given takes the whole module through
++ * the front end, four times for a specialized one: 50 to 300 ms each on the Galaxy S7, on Core Animation's own thread,
++ * whenever an effect was first used after a start (frames of 0.4 to 1.1 s; the binaries were in the cache all along).
++ * So what was read is kept, by a hash of the module, the entry point and the values. A refusal is not kept. */
++#define MM_FN_RECORD 1 /* one more whenever what is written below changes */
++
++static void
++fn_key(const void *bitcode, size_t size, const char *entry, const struct mm_function_constant *values, unsigned count,
++       bool specialized, blake3_hash key)
++{
++   const uint32_t head[] = {MM_FN_RECORD, mm_record_version(), sizeof(struct air_shader_info),
++                            sizeof(struct air_resource), sizeof(struct air_varying),
++                            sizeof(struct air_vertex_attribute), sizeof(struct air_constant_value), specialized, count,
++                            mm_switch_visible(), (uint32_t)size};
++   struct mesa_blake3 b;
++   _mesa_blake3_init(&b);
++   _mesa_blake3_update(&b, "mm function record", 18);
++   _mesa_blake3_update(&b, head, sizeof(head));
++   _mesa_blake3_update(&b, entry, strlen(entry) + 1);
++   for (unsigned i = 0; i < count; i++) {
++      const uint32_t v[3] = {(uint32_t)values[i].index, (uint32_t)values[i].type, values[i].name != NULL};
++      _mesa_blake3_update(&b, v, sizeof(v));
++      if (values[i].name)
++         _mesa_blake3_update(&b, values[i].name, strlen(values[i].name) + 1);
++      _mesa_blake3_update(&b, values[i].bytes, sizeof(values[i].bytes));
++   }
++   _mesa_blake3_update(&b, bitcode, size);
++   _mesa_blake3_final(&b, key);
++}
++
++static void
++rec_put(struct util_dynarray *r, const void *data, size_t size)
++{
++   if (size)
++      util_dynarray_append_array(r, uint8_t, data, size);
++}
++
++static void
++rec_put_string(struct util_dynarray *r, const char *s)
++{
++   const uint32_t n = s ? (uint32_t)strlen(s) : UINT32_MAX;
++   rec_put(r, &n, sizeof(n));
++   if (s)
++      rec_put(r, s, n);
++}
++
++struct rec_reader {
++   void *ctx;
++   const uint8_t *p, *end;
++   bool bad;
++};
++
++static void
++rec_get(struct rec_reader *r, void *out, size_t size)
++{
++   if (r->bad || size > (size_t)(r->end - r->p)) {
++      r->bad = true;
++      memset(out, 0, size);
++      return;
++   }
++   if (size)
++      memcpy(out, r->p, size);
++   r->p += size;
++}
++
++static const char *
++rec_get_string(struct rec_reader *r)
++{
++   uint32_t n;
++   rec_get(r, &n, sizeof(n));
++   if (r->bad || n == UINT32_MAX)
++      return NULL;
++   if (n > (size_t)(r->end - r->p)) {
++      r->bad = true;
++      return NULL;
++   }
++   const char *s = ralloc_strndup(r->ctx, (const char *)r->p, n);
++   r->p += n;
++   return s;
++}
++
++/* COUNT things of SIZE bytes, in the function's memory; NULL for none (or a record that does not hold them) */
++static void *
++rec_get_array(struct rec_reader *r, unsigned count, size_t size)
++{
++   if (r->bad || !count)
++      return NULL;
++   if (count > (size_t)(r->end - r->p) / size) {
++      r->bad = true;
++      return NULL;
++   }
++   void *a = ralloc_memdup(r->ctx, r->p, count * size);
++   r->p += count * size;
++   return a;
++}
++
++static void
++fn_record_store(const struct mm_air_function *f, const blake3_hash key)
++{
++   if (!mm_record_version())
++      return;
++   const struct air_shader_info *in = &f->info;
++   const uint32_t head[4] = {(uint32_t)f->stage, f->visible, f->reads_position, f->num_constants};
++   struct util_dynarray r;
++   util_dynarray_init(&r, NULL);
++   rec_put(&r, head, sizeof(head));
++   rec_put(&r, f->fc_hash, sizeof(f->fc_hash));
++   rec_put(&r, f->constants, f->num_constants * sizeof(*f->constants));
++   rec_put(&r, in, sizeof(*in)); /* (its pointers are written over when it is read) */
++   rec_put_string(&r, in->entry_point);
++   rec_put(&r, in->resources, in->num_resources * sizeof(*in->resources));
++   for (unsigned i = 0; i < in->num_resources; i++) {
++      rec_put_string(&r, in->resources[i].name);
++      rec_put_string(&r, in->resources[i].type_name);
++   }
++   rec_put(&r, in->varyings, in->num_varyings * sizeof(*in->varyings));
++   for (unsigned i = 0; i < in->num_varyings; i++)
++      rec_put_string(&r, in->varyings[i].name);
++   rec_put(&r, in->vertex_attributes, in->num_vertex_attributes * sizeof(*in->vertex_attributes));
++   for (unsigned i = 0; i < in->num_vertex_attributes; i++) {
++      rec_put_string(&r, in->vertex_attributes[i].name);
++      rec_put_string(&r, in->vertex_attributes[i].type_name);
++      rec_put_string(&r, in->vertex_attributes[i].function_constant);
++   }
++   for (unsigned i = 0; i < in->num_notes; i++)
++      rec_put_string(&r, in->notes[i]);
++   rec_put(&r, in->constant_data, in->constant_data ? in->constant_data_size : 0);
++   mm_record_store(key, &r);
++   util_dynarray_fini(&r);
++}
++
++/* F's stage, interface and constants as they were read before. False: F is as it was (but for memory of its own). */
++static bool
++fn_record_load(struct mm_air_function *f, const blake3_hash key)
++{
++   struct util_dynarray bytes;
++   util_dynarray_init(&bytes, NULL);
++   if (!mm_record_load(key, &bytes)) {
++      util_dynarray_fini(&bytes);
++      return false;
++   }
++   struct rec_reader r = {.ctx = f->ctx, .p = bytes.data, .end = (const uint8_t *)bytes.data + bytes.size};
++   struct air_shader_info in;
++   uint32_t head[4];
++   uint8_t hash[sizeof(f->fc_hash)];
++   rec_get(&r, head, sizeof(head));
++   rec_get(&r, hash, sizeof(hash));
++   struct air_constant_value *constants = rec_get_array(&r, head[3], sizeof(*constants));
++   rec_get(&r, &in, sizeof(in));
++   in.entry_point = rec_get_string(&r);
++   in.resources = rec_get_array(&r, in.num_resources, sizeof(*in.resources));
++   for (unsigned i = 0; !r.bad && i < in.num_resources; i++) {
++      in.resources[i].name = rec_get_string(&r);
++      in.resources[i].type_name = rec_get_string(&r);
++   }
++   in.varyings = rec_get_array(&r, in.num_varyings, sizeof(*in.varyings));
++   for (unsigned i = 0; !r.bad && i < in.num_varyings; i++)
++      in.varyings[i].name = rec_get_string(&r);
++   in.vertex_attributes = rec_get_array(&r, in.num_vertex_attributes, sizeof(*in.vertex_attributes));
++   for (unsigned i = 0; !r.bad && i < in.num_vertex_attributes; i++) {
++      in.vertex_attributes[i].name = rec_get_string(&r);
++      in.vertex_attributes[i].type_name = rec_get_string(&r);
++      in.vertex_attributes[i].function_constant = rec_get_string(&r);
++   }
++   if (!r.bad && in.num_notes > (size_t)(r.end - r.p) / sizeof(uint32_t))
++      r.bad = true;
++   in.notes = !r.bad && in.num_notes ? ralloc_array(f->ctx, const char *, in.num_notes) : NULL;
++   for (unsigned i = 0; !r.bad && i < in.num_notes; i++)
++      in.notes[i] = rec_get_string(&r);
++   in.constant_data = in.constant_data ? rec_get_array(&r, in.constant_data_size, 1) : NULL;
++   const bool ok = !r.bad && r.p == r.end;
++   util_dynarray_fini(&bytes);
++   if (!ok)
++      return false;
++   f->stage = (mesa_shader_stage)(int32_t)head[0];
++   f->visible = head[1];
++   f->reads_position = head[2];
++   f->num_constants = head[3];
++   f->constants = constants;
++   memcpy(f->fc_hash, hash, sizeof(hash));
++   f->info = in;
++   return true;
++}
++
++/* The function of that name, its module copied and nothing of it read yet */
++static struct mm_air_function *
++fn_alloc(const struct mm_air_library *l, const char *name)
+ {
+    unsigned i = 0;
+    while (i < l->count && (!name || strcmp(l->names[i], name)))
+@@ -183,6 +372,14 @@ mm_air_function_new(const struct mm_air_library *l, const char *name)
+    f->bitcode = ralloc_memdup(ctx, l->bitcode[i], l->size[i]); /* a function outlives its library */
+    f->size = l->size[i];
+    f->entry = ralloc_strdup(ctx, l->names[i]);
++   return f;
++}
++
++/* Reads what mm_air_function_new gives; false, F destroyed, when it is refused */
++static bool
++fn_read(struct mm_air_function *f)
++{
++   void *ctx = f->ctx;
+    const char *err = NULL;
+    struct air_to_nir_options opts = {.interface_only = true, .interface_inline_samplers = true};
+    nir_shader *iface =
+@@ -197,17 +394,33 @@ mm_air_function_new(const struct mm_air_library *l, const char *name)
+          f->info.stage = MESA_SHADER_NONE;
+          f->stage = MESA_SHADER_NONE;
+          f->visible = true;
+-         return f;
++         return true;
+       }
+       mm_set_error(MM_DRIVER ": not supported: function %s: %s", f->entry, err ? err : "unreadable");
+       ralloc_free(ctx);
+-      return NULL;
++      return false;
+    }
+    f->stage = f->info.stage;
+    f->reads_position =
+       f->stage == MESA_SHADER_FRAGMENT && BITSET_TEST(iface->info.system_values_read, SYSTEM_VALUE_FRAG_COORD);
+    /* Function constants: the module's own list, each at zero until nmb_function_new_specialized (M2) gives values. */
+    f->num_constants = air_module_function_constants(ctx, f->bitcode, f->size, &f->constants);
++   return true;
++}
++
++struct mm_air_function *
++mm_air_function_new(const struct mm_air_library *l, const char *name)
++{
++   struct mm_air_function *f = fn_alloc(l, name);
++   if (!f)
++      return NULL;
++   blake3_hash key;
++   fn_key(f->bitcode, f->size, f->entry, NULL, 0, false, key);
++   if (fn_record_load(f, key))
++      return f;
++   if (!fn_read(f))
++      return NULL;
++   fn_record_store(f, key);
+    return f;
+ }
+ 
+@@ -215,9 +428,14 @@ struct mm_air_function *
+ mm_air_function_specialize(const struct mm_air_library *l, const char *name, const struct mm_function_constant *values,
+                            unsigned count)
+ {
+-   struct mm_air_function *f = mm_air_function_new(l, name);
++   struct mm_air_function *f = fn_alloc(l, name);
+    if (!f)
+       return NULL;
++   blake3_hash key;
++   fn_key(f->bitcode, f->size, f->entry, values, count, true, key);
++   const bool known = fn_record_load(f, key);
++   if (!known && !fn_read(f))
++      return NULL;
+    f->fc_values = rzalloc_array(f->ctx, struct air_function_constant_value, count ? count : 1);
+    for (unsigned i = 0; i < count; i++) {
+       f->fc_values[i].index = values[i].index;
+@@ -227,6 +445,8 @@ mm_air_function_specialize(const struct mm_air_library *l, const char *name, con
+    }
+    f->num_fc_values = count;
+    f->specialized = true;
++   if (known)
++      return f;
+    /* air_function_constants_hash checks what Metal checks: every required constant set, each value's type */
+    const char *err = NULL;
+    if (!air_function_constants_hash(f->ctx, f->bitcode, f->size, f->entry, f->fc_values, count, f->fc_hash, &err)) {
+@@ -249,6 +469,7 @@ mm_air_function_specialize(const struct mm_air_library *l, const char *name, con
+    }
+    if (!f->visible)
+       f->info = info;
++   fn_record_store(f, key);
+    return f;
+ }
+ 
 diff --git a/native-metal/src/mesa/air_translate.c b/native-metal/src/mesa/air_translate.c
 index 25b5d9c..d8f2aa3 100644
 --- a/native-metal/src/mesa/air_translate.c
@@ -2718,7 +3007,7 @@ index cb6d6ac..e07aaa8 100644
  
  /* -- its code -- */
 diff --git a/native-metal/src/mesa/shader_cache.c b/native-metal/src/mesa/shader_cache.c
-index 1f73339..6ca52ea 100644
+index 1f73339..79482ee 100644
 --- a/native-metal/src/mesa/shader_cache.c
 +++ b/native-metal/src/mesa/shader_cache.c
 @@ -3,9 +3,12 @@
@@ -2734,7 +3023,7 @@ index 1f73339..6ca52ea 100644
  #include <sys/stat.h>
  #include <unistd.h>
  
-@@ -22,9 +25,70 @@ struct mm_cache_header {
+@@ -22,9 +25,75 @@ struct mm_cache_header {
     blake3_hash sum; /* of what follows the header */
  };
  
@@ -2797,6 +3086,11 @@ index 1f73339..6ca52ea 100644
 +   return NULL;
 +}
 +
++static pthread_mutex_t mm_record_lock = PTHREAD_MUTEX_INITIALIZER;
++static bool mm_record_open;
++static char mm_record_dir[512];
++static uint32_t mm_record_vers;
++
  void
  mm_shader_cache_open(struct mm_shader_cache *c, const char *dir)
  {
@@ -2805,7 +3099,96 @@ index 1f73339..6ca52ea 100644
     c->dir[0] = 0;
     if (!dir || !*dir)
        return;
-@@ -53,6 +117,8 @@ mm_shader_cache_load(struct mm_shader_cache *c, const blake3_hash key, void *inf
+@@ -34,6 +103,88 @@ mm_shader_cache_open(struct mm_shader_cache *c, const char *dir)
+    if (mkdir(path, 0755) != 0 && errno != EEXIST)
+       return;
+    memcpy(c->dir, path, sizeof(path));
++   /* (functions are read without a device at hand; a process has one directory) */
++   pthread_mutex_lock(&mm_record_lock);
++   if (!__atomic_load_n(&mm_record_open, __ATOMIC_RELAXED)) {
++      memcpy(mm_record_dir, path, sizeof(path));
++      mm_record_vers = c->version;
++      __atomic_store_n(&mm_record_open, true, __ATOMIC_RELEASE);
++   }
++   pthread_mutex_unlock(&mm_record_lock);
++}
++
++uint32_t
++mm_record_version(void)
++{
++   return __atomic_load_n(&mm_record_open, __ATOMIC_ACQUIRE) ? mm_record_vers : 0;
++}
++
++struct mm_record_header {
++   char magic[8];
++   uint32_t version, size;
++   blake3_hash key;
++   blake3_hash sum; /* of what follows the header */
++};
++static const char mm_record_magic[8] = "mmfunct1";
++
++bool
++mm_record_load(const blake3_hash key, struct util_dynarray *out)
++{
++   if (!mm_record_version())
++      return false;
++   char hex[BLAKE3_HEX_LEN], path[600];
++   _mesa_blake3_format(hex, key);
++   snprintf(path, sizeof(path), "%s/%s.fn", mm_record_dir, hex);
++   FILE *f = fopen(path, "rb");
++   if (!f)
++      f = mm_pack_find(key);
++   if (!f)
++      return false;
++   struct mm_record_header h;
++   bool ok = fread(&h, sizeof(h), 1, f) == 1 && !memcmp(h.magic, mm_record_magic, sizeof(h.magic)) &&
++             h.version == mm_record_vers && h.size > 0 && h.size < (4u << 20) &&
++             !memcmp(h.key, key, sizeof(blake3_hash));
++   void *bytes = ok ? malloc(h.size) : NULL;
++   ok = ok && bytes && fread(bytes, h.size, 1, f) == 1 && fgetc(f) == EOF;
++   fclose(f);
++   if (ok) {
++      struct mesa_blake3 b;
++      blake3_hash sum;
++      _mesa_blake3_init(&b);
++      _mesa_blake3_update(&b, bytes, h.size);
++      _mesa_blake3_final(&b, sum);
++      ok = !memcmp(sum, h.sum, sizeof(sum));
++   }
++   if (ok)
++      util_dynarray_append_array(out, uint8_t, bytes, h.size);
++   free(bytes);
++   return ok;
++}
++
++void
++mm_record_store(const blake3_hash key, const struct util_dynarray *record)
++{
++   if (!mm_record_version() || !record->size)
++      return;
++   struct mm_record_header h = {.version = mm_record_vers, .size = record->size};
++   memcpy(h.magic, mm_record_magic, sizeof(h.magic));
++   memcpy(h.key, key, sizeof(blake3_hash));
++   struct mesa_blake3 b;
++   _mesa_blake3_init(&b);
++   _mesa_blake3_update(&b, record->data, record->size);
++   _mesa_blake3_final(&b, h.sum);
++   char hex[BLAKE3_HEX_LEN], path[600], tmp[640];
++   _mesa_blake3_format(hex, key);
++   snprintf(path, sizeof(path), "%s/%s.fn", mm_record_dir, hex);
++   static unsigned stores;
++   snprintf(tmp, sizeof(tmp), "%s.%d.%u.tmp", path, (int)getpid(), __atomic_add_fetch(&stores, 1, __ATOMIC_RELAXED));
++   FILE *f = fopen(tmp, "wb");
++   if (!f)
++      return;
++   bool ok = fwrite(&h, sizeof(h), 1, f) == 1 && fwrite(record->data, record->size, 1, f) == 1;
++   ok = fclose(f) == 0 && ok;
++   if (!ok || rename(tmp, path) != 0)
++      unlink(tmp);
+ }
+ 
+ static void
+@@ -53,6 +204,8 @@ mm_shader_cache_load(struct mm_shader_cache *c, const blake3_hash key, void *inf
     char path[600];
     mm_cache_path(c, key, path, sizeof(path));
     FILE *f = fopen(path, "rb");
@@ -2814,6 +3197,23 @@ index 1f73339..6ca52ea 100644
     if (!f)
        return false;
     struct mm_cache_header h;
+diff --git a/native-metal/src/mesa/shader_cache.h b/native-metal/src/mesa/shader_cache.h
+index a41465d..fdcf128 100644
+--- a/native-metal/src/mesa/shader_cache.h
++++ b/native-metal/src/mesa/shader_cache.h
+@@ -23,6 +23,12 @@ bool mm_shader_cache_load(struct mm_shader_cache *, const blake3_hash key, void
+                           struct util_dynarray *code);
+ void mm_shader_cache_store(struct mm_shader_cache *, const blake3_hash key, const void *info, const void *layout,
+                            const struct util_dynarray *code);
++/* What was read out of a function once (air_function.c), beside the compiled shaders and by the same rules: a sum that is
++ * checked, a file renamed into place, the pack asked where there is none. VERSION: of the first cache opened, part of
++ * the caller's key. False: not there, or nothing is kept. */
++uint32_t mm_record_version(void);
++bool mm_record_load(const blake3_hash key, struct util_dynarray *out);
++void mm_record_store(const blake3_hash key, const struct util_dynarray *record);
+ /* Whether this thread takes only what is there (mm_set_cache_only). _miss: it would have to compile FUNCTION; then true,
+  * with the error set */
+ bool mm_shader_cache_only(void);
 diff --git a/native-metal/src/pipeline/compute_pipeline.c b/native-metal/src/pipeline/compute_pipeline.c
 index bf11e9b..51d584f 100644
 --- a/native-metal/src/pipeline/compute_pipeline.c
