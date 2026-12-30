@@ -206,7 +206,7 @@ __attribute__((used)) static const struct { const void *replacement, *replacee; 
 #endif
 
 /*
- * Tests only, with /private/var/herolte/bt/log there: bluetoothd's own log. The logging library looks at OS_ACTIVITY_DT_MODE
+ * Tests only, with a 1 in /private/var/herolte/bt/log: bluetoothd's own log. The logging library looks at OS_ACTIVITY_DT_MODE
  * before this library's constructor runs, so the program is started again in place (the same pid: launchd's) with it set.
  */
 #define BT_LOG_WANTED   "/private/var/herolte/bt/log"
@@ -217,7 +217,15 @@ own_log(void)
 	static const char *const places[] = { "/private/var/herolte/state/bluetoothd.log", "/private/var/mobile/Library/Logs/bluetoothd.log",
 		"/private/var/tmp/bluetoothd.log", "/dev/console" };
 
-	if (access(BT_LOG_WANTED, F_OK) != 0) {
+	int wanted = open(BT_LOG_WANTED, O_RDONLY | O_CLOEXEC);
+	char yes = '0';
+
+	if (wanted >= 0) {
+		(void)read(wanted, &yes, 1);
+		close(wanted);
+	}
+	if (yes != '1') {               /* a package cannot take a file away again, only write another one: 0 is off */
+		(void)unlink(places[0]);
 		return;
 	}
 	if (getenv("OS_ACTIVITY_DT_MODE") == NULL) {
