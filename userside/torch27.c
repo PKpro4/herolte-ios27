@@ -1,6 +1,6 @@
 /*
- * t.dylib: iOS 27's flashlight on the Galaxy S7, with no back camera. Inserted into SpringBoard only
- * (sweetinject=...;/private/var/herolte/lib/t.dylib,SpringBoard).
+ * iOS 27's flashlight on the Galaxy S7, with no back camera. Part of g.dylib (guard27.c); it acts in SpringBoard only and
+ * passes every question on unchanged in the other programs.
  *
  * Control Center's button and slider go through SpringBoard's SBUIFlashlightController to AVFoundation's AVFlashlight,
  * which normally asks cameracaptured for the back camera's torch. Here AVFlashlight's methods are replaced and write the
@@ -12,7 +12,6 @@
  * the last close (kernel/torch-close-off.patch: without that patch the light stays on until the kernel's 10 minute limit).
  *
  * Without /dev/hakios-torch nothing is replaced and every answer is MobileGestalt's own.
- * NOT RUN ON A PHONE.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <errno.h>

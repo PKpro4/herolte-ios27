@@ -25,6 +25,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <execinfo.h>
 #include <fcntl.h>
 #include <libkern/OSCacheControl.h>
@@ -617,6 +618,23 @@ tour_step(void *context)
 				((void (*)(id, SEL))objc_msgSend)(v, sel_registerName("cancelVolumeEvent"));
 			}
 			how = "asked";
+		}
+	} else if (!strcmp(s->what, "recents") || !strcmp(s->what, "back")) {
+		/* the kernel's capacitive keys, pressed without a finger (xnu/ios27/s7-keys.patch; only in a test with herotwrp) */
+		int key = s->what[0] == 'r' ? 1 : 2;
+		how = sysctlbyname("kern.hero_tkey", NULL, NULL, &key, sizeof(key)) == 0 ? "asked" : strerror(errno);
+	} else if (!strcmp(s->what, "torch")) {
+		/* as Control Center does it, percent: through AVFlashlight, which torch27.c answers for */
+		static id light;
+		(void)dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_NOW);
+		Class c = objc_getClass("AVFlashlight");
+		if (light == nil && c != Nil) {
+			light = ((id (*)(id, SEL))objc_msgSend)(((id (*)(Class, SEL))objc_msgSend)(c, sel_registerName("alloc")), sel_registerName("init"));
+		}
+		how = "no AVFlashlight";
+		if (answers(light, "setFlashlightLevel:withError:")) {
+			how = ((BOOL (*)(id, SEL, float, id *))objc_msgSend)(light, sel_registerName("setFlashlightLevel:withError:"),
+			    (float)atof(s->arg) / 100.0f, NULL) ? "yes" : "NO";
 		}
 	} else if (!strcmp(s->what, "bright")) {
 		void (*set)(float, int) = (void (*)(float, int))symbol("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices",

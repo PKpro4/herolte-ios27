@@ -1,0 +1,188 @@
+diff --git a/bsd/dev/herolte_extras.c b/bsd/dev/herolte_extras.c
+index 23841fc..1c898d6 100644
+--- a/bsd/dev/herolte_extras.c
++++ b/bsd/dev/herolte_extras.c
+@@ -1,7 +1,7 @@
+ /*
+  * The Galaxy S7 (HEROLTE, SM-G930F, Exynos 8890) on iOS 27: three features of the S7's iOS 16 kernel, ported.
+- *   herokeys=1   the two capacitive keys and their light (0347, supply 0348)
+- *   herotorch=1  /dev/hakios-torch, the rear LED as a torch (0353)
++ *   herokeys=0   without the two capacitive keys and their light (0347, supply 0348): on by default
++ *   herotorch=0  without /dev/hakios-torch, the rear LED as a torch (0353): there by default
+  *   heropanel=1  the S6E3HA3 asleep while the display is off (0359)
+  * All three default to 0: a feature that is off maps and touches no hardware.
+  *   herosleep=N  screen off, a bit mask (default 9): 1 log the drain, 2 the panel asleep (as heropanel=1),
+@@ -375,8 +375,17 @@ tk_write(uint8_t reg, uint8_t v)
+ static void
+ tk_light(bool on)
+ {
+-	if (tk_ok && tk_lit != on && tk_write(0x00, on ? 0x10 : 0x20)) {
+-		tk_lit = on;
++	static unsigned logged;
++
++	if (tk_ok && tk_lit != on) {
++		bool ok = tk_write(0x00, on ? 0x10 : 0x20);
++		if (ok) {
++			tk_lit = on;
++		}
++		if (logged < 12) {
++			logged++;
++			printf("HEROLTE TOUCHKEY: light %s%s\n", on ? "on" : "off", ok ? "" : " NOT TAKEN");
++		}
+ 	}
+ }
+ 
+@@ -482,51 +491,106 @@ tk_app_switcher(void)
+ 	sweet_hid_key(3, 0);
+ }
+ 
+-/* every 10 ms */
+-static void
++/* kern.hero_tkey: a key pressed without a finger, 1 recents, 2 back; taken only in a test nobody watches (herotwrp) */
++static volatile int tk_test;
++
++#define TK_LIGHT_NS     (3000ull * NSEC_PER_MSEC)
++#define TK_WAKE_NS      (300ull * NSEC_PER_MSEC)        /* so long after the display came on the keys do nothing yet */
++
++/* Every 10 ms, 40 with the display off. Returns the time until the next. */
++static unsigned
+ tk_poll(void)
+ {
++	static uint64_t woke;
++	static bool was_dark;
++	uint64_t now = mach_absolute_time(), ns = 0;
++	bool dark = __atomic_load_n(&hz_off_since, __ATOMIC_SEQ_CST) != 0;
+ 	uint32_t keys = tk_hw_keys();
++	unsigned recents = 0, back = 0;
+ 
+-	if (keys & ~tk_keys_before) {
++	if (was_dark && !dark) {
++		woke = now;
++		tk_pressed();           /* the display comes on, and the keys' light with it */
++	}
++	was_dark = dark;
++	if (!dark && (keys & ~tk_keys_before)) {
+ 		tk_pressed();           /* the keys' light comes on with Home, Power and the volume keys too */
+ 	}
+ 	tk_keys_before = keys;
+-	if (!(hx_rd(tk_alive, 0x04) & 1u)) {          /* the key IC has news */
++	if (!(hx_rd(tk_alive, 0x04) & 1u)) {          /* the key IC has news: read in the dark too, or it keeps its line low */
+ 		uint8_t s = 0;
+ 		if (tk_read(0x00, &s)) {
+-			unsigned recents = s & 3u, back = (s >> 2) & 3u;    /* 2 pressed, 1 released */
+ 			static unsigned logged;
+-			if (logged++ < 20) {
+-				printf("HEROLTE TOUCHKEY: status %#x (recents %u, back %u)\n", s, recents, back);
+-			}
+-			if (recents == 2 || back == 2) {
+-				tk_pressed();
+-			}
+-			if (recents == 1) {
+-				tk_app_switcher();
+-			}
+-			if (back == 1) {
+-				tk_back_swipe();
++			recents = s & 3u;
++			back = (s >> 2) & 3u;                  /* 2 pressed, 1 released */
++			if (logged < 20) {
++				logged++;
++				printf("HEROLTE TOUCHKEY: status %#x (recents %u, back %u)%s\n", s, recents, back,
++				    dark ? ", display off: nothing done" : "");
+ 			}
+ 		}
+ 	}
++	int test = __atomic_exchange_n(&tk_test, 0, __ATOMIC_SEQ_CST);
++	if (test != 0) {
++		printf("HEROLTE TOUCHKEY: test: %s%s\n", test == 1 ? "recents" : "back", dark ? ", display off: nothing done" : "");
++		recents = test == 1 ? 1 : 0;
++		back = test == 2 ? 1 : 0;
++	}
++	if (dark) {
++		tk_light(false);        /* a hand or a pocket on the keys of a phone that is off */
++		return 40;
++	}
++	if (woke != 0) {
++		absolutetime_to_nanoseconds(now - woke, &ns);
++		if (ns < TK_WAKE_NS) {
++			return 10;
++		}
++		woke = 0;
++	}
++	if (recents != 0 || back != 0) {
++		tk_pressed();
++	}
++	if (recents == 1) {
++		tk_app_switcher();
++	}
++	if (back == 1) {
++		tk_back_swipe();
++	}
+ 	if (tk_lit) {
+-		uint64_t ns = 0;
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - tk_last_press, &ns);
+-		if (ns > 3000ull * NSEC_PER_MSEC) {
++		if (ns > TK_LIGHT_NS) {
+ 			tk_light(false);
+ 		}
+ 	}
++	return 10;
++}
++
++static int
++tk_test_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	int key = 0, seconds = 0, error = req->newptr == USER_ADDR_NULL ? EINVAL : SYSCTL_IN(req, &key, sizeof(key));
++
++	if (error != 0) {
++		return error;
++	}
++	if (!tk_ok || !PE_parse_boot_argn("herotwrp", &seconds, sizeof(seconds)) || seconds <= 0) {
++		return ENOTSUP;
++	}
++	if (key != 1 && key != 2) {
++		return EINVAL;
++	}
++	__atomic_store_n(&tk_test, key, __ATOMIC_SEQ_CST);
++	return 0;
+ }
++SYSCTL_PROC(_kern, OID_AUTO, hero_tkey, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, NULL, 0,
++    tk_test_sysctl, "I", "tests: the recents (1) or back (2) key");
+ 
+ static void
+ tk_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ 	if (tk_init()) {
+ 		for (;;) {
+-			tk_poll();
+-			hx_msleep(&tk_pins, 10);
++			hx_msleep(&tk_pins, tk_poll());
+ 		}
+ 	}
+ 	thread_terminate(current_thread());
+@@ -976,6 +1040,15 @@ hx_arg(const char *name)
+ 	return PE_parse_boot_argn(name, &v, sizeof(v)) && v != 0;
+ }
+ 
++/* on unless the start line says NAME=0 */
++static bool
++hx_arg_or_on(const char *name)
++{
++	int v = 1;
++
++	return !PE_parse_boot_argn(name, &v, sizeof(v)) || v != 0;
++}
++
+ /* from bsdinit_task(): devfs is there, launchd is not yet */
+ void
+ herolte_extras_start(void)
+@@ -986,8 +1059,8 @@ herolte_extras_start(void)
+ 		return;
+ 	}
+ 	started = true;
+-	hx_keys_on = hx_arg("herokeys");
+-	hx_torch_on = hx_arg("herotorch");
++	hx_keys_on = hx_arg_or_on("herokeys");
++	hx_torch_on = hx_arg_or_on("herotorch");
+ 	hz_mode = HZ_MEASURE | HZ_CLOCKS;
+ 	PE_parse_boot_argn("herosleep", &hz_mode, sizeof(hz_mode));
+ 	bool panel = hx_arg("heropanel") || (hz_mode & HZ_PANEL);

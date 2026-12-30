@@ -16,12 +16,10 @@ CC="xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 $V8 -O2 -
 DY="-dynamiclib -Wl,-not_for_dyld_shared_cache"
 
 HERO_CFLAGS="$V8" sh "$SC/tools/ios27/camera/build.sh" "$OUT/lib/c.dylib"
-$CC $DY -install_name /private/var/herolte/lib/t.dylib -framework CoreFoundation -lobjc -lMobileGestalt \
-	-o "$OUT/lib/t.dylib" "$HERE/torch27.c"
 $CC $DY -install_name /private/var/herolte/lib/bt.dylib -framework CoreFoundation -lMobileGestalt \
 	-o "$OUT/lib/bt.dylib" "$HERE/bt27user.c"
-$CC $DY -install_name /private/var/herolte/lib/g.dylib -framework CoreFoundation -lobjc \
-	-o "$OUT/lib/g.dylib" "$HERE/guard27.c" "$HERE/display27.c"
+$CC $DY -install_name /private/var/herolte/lib/g.dylib -framework CoreFoundation -lobjc -lMobileGestalt \
+	-o "$OUT/lib/g.dylib" "$HERE/guard27.c" "$HERE/display27.c" "$HERE/torch27.c"
 # backboardd's hook, as gpu/ios27-metal/build-metal.sh makes it: here too, so a change to it needs no new driver
 python3 "$HERE/../gpu/ios27-metal/sbca-metal.py" "$SC/userland/src/sbca.c" "$OUT/sbca-metal.c"
 xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 $V8 -O2 -Wall -Wno-unused-function -dynamiclib -install_name /usr/lib/sbca.dylib \
@@ -38,16 +36,16 @@ python3 "$HERE/arm64e.py" "$OUT/plain" "$D/HakiosAudio"; rm "$OUT/plain"; chmod 
 cp "$SC/userland/src/audio_plugin.plist" "$D/Info.plist"
 cp "$SC"/tools/ios27/audio-bt/bluetool/N104AP.boot.script "$SC"/tools/ios27/audio-bt/bluetool/N104AP.init.script "$OUT/bluetool/"
 
-codesign -s - -f "$OUT/lib/s.dylib" "$OUT/lib/t.dylib" "$OUT/lib/g.dylib" "$OUT/lib/bt.dylib"
+codesign -s - -f "$OUT/lib/s.dylib" "$OUT/lib/g.dylib" "$OUT/lib/bt.dylib"
 codesign -s - -f -i com.herolte.autorun-bt "$OUT/autorun-bt"
 codesign -s - -f -i com.herolte.appstore27 "$OUT/appstore27"
 codesign -s - -f "$D"
 codesign -v "$D"
 [ "$(lipo -archs "$D/HakiosAudio")" = arm64e ]
 xcrun dyld_info -fixups "$D/HakiosAudio" | tail -n +2 | awk 'END { exit NR < 40 }'
-for f in "$OUT/lib/s.dylib" "$OUT/lib/c.dylib" "$OUT/lib/t.dylib" "$OUT/lib/g.dylib" "$OUT/lib/bt.dylib" "$OUT/autorun-bt" "$OUT/appstore27"; do
+for f in "$OUT/lib/s.dylib" "$OUT/lib/c.dylib" "$OUT/lib/g.dylib" "$OUT/lib/bt.dylib" "$OUT/autorun-bt" "$OUT/appstore27"; do
 	[ "$(lipo -archs "$f")" = arm64 ] || { echo "$f is not plain arm64: $(lipo -archs "$f")" >&2; exit 1; }
 	codesign -v "$f"
 done
-bash "$HERE/check-armv8.sh" "$OUT/lib/s.dylib" "$OUT/lib/c.dylib" "$OUT/lib/t.dylib" "$OUT/lib/g.dylib" "$OUT/lib/bt.dylib" "$OUT/autorun-bt" "$OUT/appstore27"
+bash "$HERE/check-armv8.sh" "$OUT/lib/s.dylib" "$OUT/lib/c.dylib" "$OUT/lib/g.dylib" "$OUT/lib/bt.dylib" "$OUT/autorun-bt" "$OUT/appstore27"
 (cd "$OUT" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs shasum -a 256 > SHA256SUMS && cat SHA256SUMS)
