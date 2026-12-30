@@ -1,0 +1,78 @@
+diff --git a/osfmk/arm64/loose_ends.c b/osfmk/arm64/loose_ends.c
+index 2f5845f..8faa83a 100644
+--- a/osfmk/arm64/loose_ends.c
++++ b/osfmk/arm64/loose_ends.c
+@@ -51,6 +51,11 @@
+ #include <vm/pmap.h>
+ 
+ #include <arm/misc_protos.h>
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#include <kern/thread.h>
++#include <vm/vm_fault.h>
++#include <vm/vm_map_xnu.h>
++#endif
+ 
+ #include <sys/errno.h>
+ 
+@@ -69,6 +74,32 @@
+ #define BCOPY_PHYS_SRC_IS_USER(flags) (((flags) & (cppvPsrc | cppvKmap)) == 0)
+ #define BCOPY_PHYS_DST_IS_USER(flags) (((flags) & (cppvPsnk | cppvKmap)) == 0)
+ 
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++/*
++ * A copy through a window of the processor runs with preemption off, and vm_fault() refuses to bring a page in then: user memory
++ * that was not in at that moment failed the copy (EFAULT). Seen in cluster_write() from a mapped file: write() failed now and
++ * then, and locationd died of it. With the window closed the pages are brought in, and the copy is tried again.
++ */
++static bool
++herolte_copy_bring_in(addr64_t user, vm_size_t count, vm_prot_t prot)
++{
++	vm_map_t map = current_map();
++	const vm_map_offset_t mask = VM_MAP_PAGE_MASK(map), last = (user + count - 1) & ~mask;
++
++	if (count == 0 || user + count < user || get_preemption_level() != 0 || !ml_get_interrupts_enabled()) {
++		return false;
++	}
++	for (vm_map_offset_t page = user & ~mask;; page += mask + 1) {
++		if (vm_fault(map, page, prot, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0) != KERN_SUCCESS) {
++			return false;
++		}
++		if (page == last) {
++			return true;
++		}
++	}
++}
++#endif
++
+ static kern_return_t
+ bcopy_phys_internal(addr64_t src, addr64_t dst, vm_size_t bytes, int flags)
+ {
+@@ -82,6 +113,9 @@ bcopy_phys_internal(addr64_t src, addr64_t dst, vm_size_t bytes, int flags)
+ 	ppnum_t         pn_dst;
+ 	addr64_t        end __assert_only;
+ 	kern_return_t   res = KERN_SUCCESS;
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	unsigned int    tries = 0;
++#endif
+ 
+ 	if (!BCOPY_PHYS_SRC_IS_USER(flags)) {
+ 		assert(!__improbable(os_add_overflow(src, bytes, &end)));
+@@ -244,6 +278,18 @@ bcopy_phys_internal(addr64_t src, addr64_t dst, vm_size_t bytes, int flags)
+ 		if (use_copy_window_src || use_copy_window_dst) {
+ 			mp_enable_preemption();
+ 		}
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++		/* (a few times: the page may be gone again before the copy gets to it) */
++		if (res != KERN_SUCCESS && (use_copy_window_src || use_copy_window_dst) && tries < 8 &&
++		    (BCOPY_PHYS_SRC_IS_USER(flags) || BCOPY_PHYS_DST_IS_USER(flags)) &&
++		    herolte_copy_bring_in(BCOPY_PHYS_SRC_IS_USER(flags) ? src : dst, count,
++		    BCOPY_PHYS_SRC_IS_USER(flags) ? VM_PROT_READ : VM_PROT_READ | VM_PROT_WRITE)) {
++			tries++;
++			res = KERN_SUCCESS;
++			continue;
++		}
++		tries = 0;
++#endif
+ 
+ 		src += count;
+ 		dst += count;
