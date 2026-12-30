@@ -124,4 +124,14 @@ gl_wanted(void)
 	return 0;
 }
 ''')
+# The switch does not count for a display that is marked to be drawn with the all-purpose function, and is read before mtl2-env can say anything: the one
+# place that looks at both (CA::OGL::MetalContext::draw) takes the way of the function made for the effect, always. 24B156's address; the
+# instruction is compared before it is replaced.
+r('''		say("sbca: sbgl=0: CoreAnimation keeps its own renderer (Metal or CPU)\\n");
+''', '''		say("sbca: sbgl=0: CoreAnimation keeps its own renderer (Metal or CPU)\\n");
+		const char *off = getenv("CA_DISABLE_GENERIC_SHADERS");
+		if (off && strcmp(off, "0") != 0) {
+			patch_instruction("MetalContext::draw -> no all-purpose shader", 0x184377704UL, 0x379000b9u, 0x14000005u);
+		}
+''')
 open(sys.argv[2], 'w').write(t)
