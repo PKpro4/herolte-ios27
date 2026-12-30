@@ -13,7 +13,7 @@ diff --git a/bsd/dev/herolte_tee27.c b/bsd/dev/herolte_tee27.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/herolte_tee27.c
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,236 @@
 +/*
 + * The Galaxy S7's (HEROLTE, Exynos 8890) secure system on iOS 27: Trustonic's Kinibi, which the bootloader starts at EL3/S-EL1
 + * and which alone may talk to the fingerprint reader. Stage 1, tests only:
@@ -33,6 +33,7 @@ new file mode 100644
 +#include <string.h>
 +#include <libkern/libkern.h>
 +#include <mach/mach_types.h>
++#include <mach/thread_act.h>
 +#include <mach/mach_time.h>
 +#include <kern/clock.h>
 +#include <kern/thread.h>

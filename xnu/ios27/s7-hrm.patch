@@ -1,0 +1,384 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -191,6 +191,7 @@ bsd/dev/herolte_bright27.c	optional scion_generic_arm64
+ bsd/dev/herolte_bt27.c	optional scion_generic_arm64
+ bsd/dev/herolte_rearcam27.c	optional scion_generic_arm64
+ bsd/dev/herolte_tee27.c	optional scion_generic_arm64
++bsd/dev/herolte_hrm27.c	optional scion_generic_arm64
+ bsd/dev/a5xelte_keys.c	optional scion_generic_arm64
+ bsd/dev/a5xelte_touch.c	optional scion_generic_arm64
+ bsd/dev/sweet_sample.c	optional scion_generic_arm64
+diff --git a/bsd/dev/herolte_hrm27.c b/bsd/dev/herolte_hrm27.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/herolte_hrm27.c
+@@ -0,0 +1,355 @@
++/*
++ * The Galaxy S7's (HEROLTE) heart rate sensor on iOS 27: a Maxim MAX86907 (I2C 0x51) on GPD3-3 (SCL) and GPD3-2 (SDA), fed by
++ * LDO2 (1.8 V) and LDO4 (3.3 V) of the MAX77838 (I2C 0x60) on GPD2-1 (SCL) and GPD2-0 (SDA). Both buses are driven by hand.
++ *
++ *   herohrm=1   /dev/herolte-hrm: while it is open the sensor is lit, and reads give struct hrm_sample, 100 a second
++ *   herohrm=2   also a test once, 25 s after start: the chip's name, and two seconds of samples, in the log
++ *
++ * Default 0: nothing is touched. The same MAX77838 feeds the display: of its switches only those two are ever changed, by
++ * reading the register, checking it against what a running display needs, and writing it back with the two bits different.
++ */
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) && !defined(ARM64_BOARD_CONFIG_STARLTE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/types.h>
++#include <sys/errno.h>
++#include <sys/conf.h>
++#include <sys/uio.h>
++#include <sys/proc.h>
++#include <miscfs/devfs/devfs.h>
++#include <string.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <mach/thread_act.h>
++#include <mach/mach_time.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++void herolte_hrm27_start(void);         /* bsd/kern/bsd_init.c */
++extern void IOSleep(unsigned milliseconds);
++
++struct hrm_sample {
++	uint32_t red, infrared;
++};
++
++#define HRM_PINS_PA     0x136d0000u
++#define HRM_CHIP        0x51u
++#define HRM_POWER       0x60u
++#define HRM_DISPLAY     0x15u           /* the MAX77838's BUCK, LDO3, LDO1: the display's, on whenever it is */
++#define HRM_OURS        0x0au           /* LDO4, LDO2 */
++
++struct hrm_bus {
++	uint32_t bank;                  /* CON; DAT 4 above */
++	unsigned sda, scl;
++};
++static const struct hrm_bus hrm_power = { 0x60, 0, 1 }, hrm_chip = { 0x80, 2, 3 };
++
++static LCK_GRP_DECLARE(hrm_lck_grp, "herolte_hrm");
++static LCK_MTX_DECLARE(hrm_mtx, &hrm_lck_grp);
++static vm_offset_t hrm_pins;
++static bool hrm_open, hrm_lit;
++
++static uint32_t
++hrm_rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(hrm_pins + off);
++}
++
++static void
++hrm_wr(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(hrm_pins + off) = v;
++	__asm__ volatile ("dsb sy");
++}
++
++/* a line is let go (an input, pulled up outside) or driven low */
++static void
++hrm_line(const struct hrm_bus *bus, unsigned pin, bool high)
++{
++	const uint32_t con = hrm_rd(bus->bank) & ~(0xfu << (4 * pin));
++
++	if (!high) {
++		hrm_wr(bus->bank + 4, hrm_rd(bus->bank + 4) & ~(1u << pin));
++	}
++	hrm_wr(bus->bank, high ? con : con | 1u << (4 * pin));
++	delay(3);
++	if (high && pin == bus->scl) {
++		for (unsigned n = 0; n < 500 && !((hrm_rd(bus->bank + 4) >> pin) & 1); n++) {
++			delay(1);
++		}
++	}
++}
++
++static void
++hrm_begin(const struct hrm_bus *bus)
++{
++	hrm_line(bus, bus->sda, true);
++	hrm_line(bus, bus->scl, true);
++	hrm_line(bus, bus->sda, false);
++	hrm_line(bus, bus->scl, false);
++}
++
++static void
++hrm_end(const struct hrm_bus *bus)
++{
++	hrm_line(bus, bus->sda, false);
++	hrm_line(bus, bus->scl, true);
++	hrm_line(bus, bus->sda, true);
++}
++
++static bool
++hrm_out(const struct hrm_bus *bus, uint8_t value)
++{
++	bool taken;
++
++	for (int bit = 7; bit >= 0; bit--) {
++		hrm_line(bus, bus->sda, (value >> bit) & 1);
++		hrm_line(bus, bus->scl, true);
++		hrm_line(bus, bus->scl, false);
++	}
++	hrm_line(bus, bus->sda, true);
++	hrm_line(bus, bus->scl, true);
++	taken = !((hrm_rd(bus->bank + 4) >> bus->sda) & 1);
++	hrm_line(bus, bus->scl, false);
++	return taken;
++}
++
++static uint8_t
++hrm_in(const struct hrm_bus *bus, bool more)
++{
++	uint8_t value = 0;
++
++	hrm_line(bus, bus->sda, true);
++	for (int bit = 7; bit >= 0; bit--) {
++		hrm_line(bus, bus->scl, true);
++		value = (uint8_t)(value << 1 | ((hrm_rd(bus->bank + 4) >> bus->sda) & 1));
++		hrm_line(bus, bus->scl, false);
++	}
++	hrm_line(bus, bus->sda, !more);
++	hrm_line(bus, bus->scl, true);
++	hrm_line(bus, bus->scl, false);
++	hrm_line(bus, bus->sda, true);
++	return value;
++}
++
++static bool
++hrm_write(const struct hrm_bus *bus, uint8_t address, uint8_t reg, uint8_t value)
++{
++	bool ok;
++
++	hrm_begin(bus);
++	ok = hrm_out(bus, (uint8_t)(address << 1)) && hrm_out(bus, reg) && hrm_out(bus, value);
++	hrm_end(bus);
++	return ok;
++}
++
++static bool
++hrm_read(const struct hrm_bus *bus, uint8_t address, uint8_t reg, uint8_t *to, unsigned count)
++{
++	bool ok;
++
++	hrm_begin(bus);
++	ok = hrm_out(bus, (uint8_t)(address << 1)) && hrm_out(bus, reg);
++	if (ok) {
++		hrm_begin(bus);
++		ok = hrm_out(bus, (uint8_t)(address << 1 | 1));
++	}
++	for (unsigned i = 0; ok && i < count; i++) {
++		to[i] = hrm_in(bus, i + 1 < count);
++	}
++	hrm_end(bus);
++	return ok;
++}
++
++/* the two supplies, on or off; read twice, as a wrong byte written here would take the display's */
++static bool
++hrm_supply(bool on)
++{
++	uint8_t a = 0, b = 0, want;
++
++	if (!hrm_read(&hrm_power, HRM_POWER, 3, &a, 1) || !hrm_read(&hrm_power, HRM_POWER, 3, &b, 1) || a != b ||
++	    (a & 0xe0) != 0 || ((a & HRM_DISPLAY) != HRM_DISPLAY && (a & HRM_DISPLAY) != 0)) {
++		printf("HEROLTE HRM: the supply chip says 0x%x, 0x%x: left alone\n", a, b);
++		return false;
++	}
++	want = (uint8_t)(on ? a | HRM_OURS : a & ~HRM_OURS);
++	if (on && (!hrm_write(&hrm_power, HRM_POWER, 0x11, 0x80 | 0x30) || !hrm_write(&hrm_power, HRM_POWER, 0x13, 0x80 | 0x6c))) {
++		return false;
++	}
++	return want == a || hrm_write(&hrm_power, HRM_POWER, 3, want);
++}
++
++static bool
++hrm_set(uint8_t reg, uint8_t value)
++{
++	return hrm_write(&hrm_chip, HRM_CHIP, reg, value);
++}
++
++/* hrm_mtx held */
++static bool
++hrm_light(bool on)
++{
++	uint8_t id[2] = { 0, 0 }, clear;
++	bool ok;
++
++	if (hrm_pins == 0) {
++		hrm_pins = ml_io_map(HRM_PINS_PA, 0x1000);
++		if (hrm_pins == 0) {
++			return false;
++		}
++	}
++	if (!on) {
++		if (hrm_lit) {
++			(void)hrm_set(0x09, 0x80);
++			hrm_lit = !hrm_supply(false);
++		}
++		return !hrm_lit;
++	}
++	if (hrm_lit) {
++		return true;
++	}
++	if (!hrm_supply(true)) {
++		return false;
++	}
++	hrm_lit = true;
++	IOSleep(20);
++	ok = hrm_read(&hrm_chip, HRM_CHIP, 0xfe, id, 2);
++	printf("HEROLTE HRM: chip %s, part 0x%x, revision 0x%x\n", ok ? "answers" : "does not answer", id[1], id[0]);
++	ok = ok && hrm_set(0x09, 0x40);
++	IOSleep(10);
++	ok = ok && hrm_read(&hrm_chip, HRM_CHIP, 0, &clear, 1) && hrm_read(&hrm_chip, HRM_CHIP, 1, &clear, 1) &&
++	    hrm_set(0x0c, 0x40) && hrm_set(0x0d, 0x40) &&       /* the two lights, a quarter of their most */
++	    hrm_set(0x11, 0x12) && hrm_set(0x12, 0) &&          /* red, then infrared */
++	    hrm_set(0x0a, 0x6e) &&                              /* 400 a second, the widest range */
++	    hrm_set(0x08, 0x50) &&                              /* four make one: 100 a second; the queue goes round */
++	    hrm_set(0x04, 0) && hrm_set(0x05, 0) && hrm_set(0x06, 0) && hrm_set(0x09, 7);
++	if (!ok) {
++		printf("HEROLTE HRM: not set up\n");
++		(void)hrm_light(false);
++	}
++	return ok;
++}
++
++/* what waits in the chip's queue (32 deep); hrm_mtx held */
++static unsigned
++hrm_take(struct hrm_sample *to, unsigned most)
++{
++	uint8_t in = 0, out = 0, b[6];
++	unsigned count, n = 0;
++
++	if (!hrm_read(&hrm_chip, HRM_CHIP, 4, &in, 1) || !hrm_read(&hrm_chip, HRM_CHIP, 6, &out, 1)) {
++		return 0;
++	}
++	count = (unsigned)(in - out) & 31u;
++	for (; n < count && n < most && hrm_read(&hrm_chip, HRM_CHIP, 7, b, 6); n++) {
++		to[n].red = ((uint32_t)b[0] << 16 | (uint32_t)b[1] << 8 | b[2]) & 0x3ffffu;
++		to[n].infrared = ((uint32_t)b[3] << 16 | (uint32_t)b[4] << 8 | b[5]) & 0x3ffffu;
++	}
++	return n;
++}
++
++static int
++hrm_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	int error = 0;
++
++	lck_mtx_lock(&hrm_mtx);
++	if (hrm_open) {
++		error = EBUSY;
++	} else if (!hrm_light(true)) {
++		error = EIO;
++	} else {
++		hrm_open = true;
++	}
++	lck_mtx_unlock(&hrm_mtx);
++	return error;
++}
++
++static int
++hrm_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	lck_mtx_lock(&hrm_mtx);
++	hrm_open = false;
++	(void)hrm_light(false);
++	lck_mtx_unlock(&hrm_mtx);
++	return 0;
++}
++
++static int
++hrm_dev_read(__unused dev_t dev, struct uio *uio, __unused int flag)
++{
++	struct hrm_sample s[16];
++	unsigned most, n = 0;
++
++	if (uio_resid(uio) < (user_ssize_t)sizeof(s[0])) {
++		return EINVAL;
++	}
++	most = uio_resid(uio) >= (user_ssize_t)sizeof(s) ? 16 : (unsigned)(uio_resid(uio) / (user_ssize_t)sizeof(s[0]));
++	for (unsigned wait = 0; wait < 50 && n == 0; wait++) {
++		lck_mtx_lock(&hrm_mtx);
++		n = hrm_lit ? hrm_take(s, most) : 0;
++		lck_mtx_unlock(&hrm_mtx);
++		if (n == 0) {
++			IOSleep(20);
++		}
++	}
++	return n == 0 ? EIO : uiomove((caddr_t)s, (int)(n * sizeof(s[0])), uio);
++}
++
++static const struct cdevsw hrm_cdevsw = {
++	.d_open = hrm_dev_open, .d_close = hrm_dev_close, .d_read = hrm_dev_read, .d_write = eno_rdwrt,
++	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
++	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
++};
++
++static void
++hrm_test(__unused void *arg, __unused wait_result_t wr)
++{
++	struct hrm_sample s[16];
++	unsigned all = 0;
++
++	IOSleep(25000);
++	lck_mtx_lock(&hrm_mtx);
++	if (!hrm_open && hrm_light(true)) {
++		for (unsigned i = 0; i < 20; i++) {
++			unsigned n;
++
++			IOSleep(100);
++			n = hrm_take(s, 16);
++			all += n;
++			if (n != 0 && i % 5 == 4) {
++				printf("HEROLTE HRM: sample %u: red %u, infrared %u\n", all, s[n - 1].red, s[n - 1].infrared);
++			}
++		}
++		printf("HEROLTE HRM: %u samples in 2 s\n", all);
++		printf("HEROLTE HRM: switched off: %s\n", hrm_light(false) ? "yes" : "no");
++	}
++	lck_mtx_unlock(&hrm_mtx);
++	thread_terminate(current_thread());
++}
++
++void
++herolte_hrm27_start(void)
++{
++	uint32_t want = 0;
++	thread_t thread;
++	int major;
++
++	(void)PE_parse_boot_argn("herohrm", &want, sizeof(want));
++	if (want == 0) {
++		return;
++	}
++	major = cdevsw_add(-1, &hrm_cdevsw);
++	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, 0, 0, 0644, "herolte-hrm") == NULL) {
++		printf("HEROLTE HRM: no /dev/herolte-hrm\n");
++	}
++	if (want == 2 && kernel_thread_start(hrm_test, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1278,6 +1278,9 @@
+ 	/* the secure system, tests: herotee=1 or 2 (bsd/dev/herolte_tee27.c) */
+ 	extern void herolte_tee27_start(void);
+ 	herolte_tee27_start();
++	/* the heart rate sensor, herohrm=1 or 2 (bsd/dev/herolte_hrm27.c) */
++	extern void herolte_hrm27_start(void);
++	herolte_hrm27_start();
+ 	/* Bluetooth, boot-arg herobt= (bsd/dev/herolte_bt27.c) */
+ 	extern void herolte_bt27_start(void);
+ 	herolte_bt27_start();
