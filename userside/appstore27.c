@@ -805,6 +805,24 @@ icons_again(void)
 	}
 }
 
+/* The graphics programs write their log only into a file that is there, and it never ends: only tests (a 1 in "sample") have one */
+static void
+test_logs_off(void)
+{
+	char yes[2] = { '0', 0 };
+	int fd = open(P("/private/var/herolte/sample"), O_RDONLY | O_NOFOLLOW);
+
+	if (fd >= 0) {
+		(void)!read(fd, yes, 1);
+		close(fd);
+	}
+	if (yes[0] != '1') {
+		(void)unlink(P("/private/var/herolte/state/mtl2.log"));
+		(void)unlink(P("/private/var/herolte/m2v-cache/u501/pipelines.log"));
+		(void)unlink(P("/private/var/herolte/m2v-cache/u0/pipelines.log"));
+	}
+}
+
 /* ---- what it does ----------------------------------------------------------------------------------------------- */
 
 static int
@@ -934,6 +952,7 @@ main(int argc, char **argv)
 		return 2;
 	}
 	icons_again();
+	test_logs_off();
 	/* the tool that had the autorun slot before */
 	if (strcmp(base, "autorun") == 0 && access(HERO "/autorun-next", X_OK) == 0) {
 		run(HERO "/autorun-next", NULL, NULL);
