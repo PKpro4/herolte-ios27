@@ -186,3 +186,83 @@ index 23841fc..1c898d6 100644
  	hz_mode = HZ_MEASURE | HZ_CLOCKS;
  	PE_parse_boot_argn("herosleep", &hz_mode, sizeof(hz_mode));
  	bool panel = hx_arg("heropanel") || (hz_mode & HZ_PANEL);
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 23077a1..7ad6da8 100755
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -965,6 +965,7 @@ exception_triage(
+ #include <vm/vm_shared_region.h>
+ #include <vm/vm_shared_region_xnu.h>  /* 11417: vm_shared_region_get/deallocate, struct vm_shared_region */
+ #include <vm/vm_map_internal.h>      /* 11417: vm_map_region_recurse_64 */
++#include <vm/pmap.h>
+ #include <arm/thread.h>
+ 
+ /*
+@@ -1061,6 +1062,55 @@ sweet_crash_frames(uint64_t *out, unsigned max, uint64_t *slide)
+ 	return n;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++/*
++ * A program that dies of a pointer that was 0: was the page it read the pointer from wiped? launchd died so on 30 December
++ * 2026: the first word of malloc's list of zones, read-only for 40 s, was 0. For each page of 16 KB a register points into:
++ * where it is in the RAM, and which of its 4 KB parts, and how many of its 64 byte lines, hold nothing but zeros.
++ */
++extern pmap_paddr_t pmap_find_pa(pmap_t pmap, addr64_t va);     /* osfmk/arm/pmap/pmap.c */
++
++static void
++herolte_crash_pages(const char *name, arm_saved_state_t *ss)
++{
++	uint64_t seen[29];
++	unsigned count = 0;
++
++	for (unsigned i = 0; i < 29; i++) {
++		const uint64_t at = get_saved_state_reg(ss, i) & 0x0000007fffffffffull, page = at & ~0x3fffull;
++		unsigned parts = 0, lines = 0, j = 0;
++
++		if (at < 0x100000000ull) {
++			continue;
++		}
++		while (j < count && seen[j] != page) {
++			j++;
++		}
++		if (j < count) {
++			continue;
++		}
++		seen[count++] = page;
++		for (unsigned line = 0; line < 256; line++) {
++			uint64_t w[8];
++
++			if (copyin((user_addr_t)(page + 64 * line), w, sizeof(w)) != 0) {
++				lines = 257;            /* not mapped, or not to be read */
++				break;
++			}
++			if ((w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) == 0) {
++				lines++;
++			} else {
++				parts |= 1u << (line / 64);
++			}
++		}
++		if (lines <= 256) {
++			printf("CRASH %s page of x%u 0x%llx: at 0x%llx in RAM, 4 KB parts empty %c%c%c%c, lines empty %u of 256\n", name, i,
++			    at, (uint64_t)pmap_find_pa(current_map()->pmap, page), parts & 1 ? '-' : 'E', parts & 2 ? '-' : 'E',
++			    parts & 4 ? '-' : 'E', parts & 8 ? '-' : 'E', lines);
++		}
++	}
++}
++#endif
+ 
+ void
+ sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode)
+@@ -1121,6 +1171,11 @@ sweet_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subc
+ 	}
+ 	sweet_crash_where(name, "x0", get_saved_state_reg(ss, 0));
+ 	sweet_crash_where(name, "x19", get_saved_state_reg(ss, 19));
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	if ((sig == 11 || sig == 10) && (uint64_t)saved_state64(ss)->far < 0x4000) {
++		herolte_crash_pages(name, ss);
++	}
++#endif
+ 
+ 	if (sig == 11 || sig == 10) {
+ 		/* Which mapping the faulting address is in, or the next one above it. */
