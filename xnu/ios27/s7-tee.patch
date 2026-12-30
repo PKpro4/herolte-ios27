@@ -1,0 +1,264 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -190,6 +190,7 @@ bsd/dev/herolte_cam27.c	optional scion_generic_arm64
+ bsd/dev/herolte_bright27.c	optional scion_generic_arm64
+ bsd/dev/herolte_bt27.c	optional scion_generic_arm64
+ bsd/dev/herolte_rearcam27.c	optional scion_generic_arm64
++bsd/dev/herolte_tee27.c	optional scion_generic_arm64
+ bsd/dev/a5xelte_keys.c	optional scion_generic_arm64
+ bsd/dev/a5xelte_touch.c	optional scion_generic_arm64
+ bsd/dev/sweet_sample.c	optional scion_generic_arm64
+diff --git a/bsd/dev/herolte_tee27.c b/bsd/dev/herolte_tee27.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/herolte_tee27.c
+@@ -0,0 +1,235 @@
++/*
++ * The Galaxy S7's (HEROLTE, Exynos 8890) secure system on iOS 27: Trustonic's Kinibi, which the bootloader starts at EL3/S-EL1
++ * and which alone may talk to the fingerprint reader. Stage 1, tests only:
++ *
++ *   herotee=1   ask whether it is there (a question that changes nothing)
++ *   herotee=2   also give it its shared page, and ask its version
++ *
++ * Default 0: nothing is asked. The calls and the layout of the shared page are the interface of Samsung's published Linux
++ * driver (drivers/gud/gud-exynos8890/MobiCoreDriver). Everything runs on CPU 0, where the secure system starts out, and by
++ * looking at the queue (no interrupt).
++ */
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) && !defined(ARM64_BOARD_CONFIG_STARLTE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/types.h>
++#include <string.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <mach/mach_time.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++void herolte_tee27_start(void);         /* bsd/kern/bsd_init.c */
++
++extern struct processor *thread_bind(struct processor *processor);
++extern struct processor *cpu_to_processor(int cpu);
++extern void *IOMallocContiguous(vm_size_t size, vm_size_t alignment, uint64_t *physical);
++extern void IOSleep(unsigned milliseconds);
++
++#define TEE_FC_INIT     0xff000001u
++#define TEE_FC_INFO     0xff000002u
++#define TEE_YIELD       3u
++#define TEE_SIQ         4u
++
++#define TEE_NOT_INITIALIZED     0u
++#define TEE_INITIALIZED         2u
++
++#define TEE_QUEUE       64u
++#define TEE_PAGE        16384u
++#define TEE_CMD_VERSION 9u
++#define TEE_RESPONSE    0x80000000u
++#define TEE_IV_TIME     2u
++
++struct tee_queue {
++	volatile uint32_t written, read, size;
++	struct {
++		volatile uint32_t session;
++		volatile int32_t payload;
++	} item[TEE_QUEUE];
++};
++
++struct tee_mcp {
++	volatile uint32_t schedule;
++	volatile uint16_t sleep_request, sleep_ready;
++	volatile int32_t timeout_ms;
++	uint32_t unused;
++	volatile uint32_t message[128];
++};
++
++/* the shared page: our queue, its queue, the command buffer, the time */
++struct tee_page {
++	struct tee_queue to, from;
++	struct tee_mcp mcp __attribute__((aligned(8)));
++	volatile uint64_t time[2];
++};
++_Static_assert(sizeof(struct tee_queue) == 524, "the queues follow each other without a gap");
++_Static_assert(__builtin_offsetof(struct tee_page, mcp) == 1048, "the place the Linux driver uses");
++_Static_assert(sizeof(struct tee_page) <= TEE_PAGE, "one page");
++
++/* one call into the secure system; four 32-bit answers */
++static void
++tee_smc(uint32_t function, uint32_t a, uint32_t b, uint32_t c, uint32_t out[4])
++{
++	register uint64_t x0 __asm__("x0") = function;
++	register uint64_t x1 __asm__("x1") = a;
++	register uint64_t x2 __asm__("x2") = b;
++	register uint64_t x3 __asm__("x3") = c;
++
++	__asm__ volatile ("dsb sy\n smc #0\n" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
++	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
++	out[0] = (uint32_t)x0;
++	out[1] = (uint32_t)x1;
++	out[2] = (uint32_t)x2;
++	out[3] = (uint32_t)x3;
++}
++
++static bool
++tee_info(uint32_t what, uint32_t *state, uint32_t *value)
++{
++	uint32_t r[4];
++
++	tee_smc(TEE_FC_INFO, what, 0, 0, r);
++	*state = r[2];
++	*value = r[3];
++	return r[1] == 0;
++}
++
++static void
++tee_time(struct tee_page *page)
++{
++	clock_sec_t s;
++	clock_nsec_t ns;
++
++	clock_get_calendar_nanotime(&s, &ns);
++	page->time[0] = (uint64_t)s;
++	page->time[1] = ns;
++}
++
++/* the command in the buffer is carried out: true with its answer in the buffer */
++static bool
++tee_command(struct tee_page *page, uint32_t command, uint32_t *result)
++{
++	uint32_t r[4], calls = 0;
++
++	page->mcp.message[0] = command;
++	page->to.item[page->to.written % TEE_QUEUE].session = 0;
++	page->to.item[page->to.written % TEE_QUEUE].payload = 0;
++	__asm__ volatile ("dmb sy");
++	page->to.written++;
++	for (unsigned ms = 0; ms < 3000; ms++) {
++		tee_time(page);
++		tee_smc(calls++ % 6 == 0 ? TEE_SIQ : TEE_YIELD, 0, 0, 0, r);
++		if (r[1] != 0) {
++			printf("HEROLTE TEE: call refused, %u\n", r[1]);
++			return false;
++		}
++		__asm__ volatile ("dmb sy");
++		while (page->from.written != page->from.read) {
++			const uint32_t i = page->from.read % TEE_QUEUE;
++			const uint32_t session = page->from.item[i].session;
++			const int32_t payload = page->from.item[i].payload;
++
++			__asm__ volatile ("dmb sy");
++			page->from.read++;
++			if (session != 0) {
++				printf("HEROLTE TEE: message from session 0x%x: %d\n", session, payload);
++				continue;
++			}
++			*result = page->mcp.message[1];
++			if (page->mcp.message[0] != (command | TEE_RESPONSE)) {
++				printf("HEROLTE TEE: command 0x%x answered by 0x%x\n", command, page->mcp.message[0]);
++				return false;
++			}
++			return true;
++		}
++		IOSleep(1);
++	}
++	printf("HEROLTE TEE: command 0x%x: no answer in 3000 calls\n", command);
++	return false;
++}
++
++static void
++tee_thread(void *arg, __unused wait_result_t wr)
++{
++	const uint32_t want = (uint32_t)(uintptr_t)arg;
++	uint32_t state = 0, value = 0, r[4], result = 0;
++	uint64_t physical = 0;
++	struct tee_page *page;
++
++	thread_bind(cpu_to_processor(0));
++	IOSleep(20000);
++	if (!tee_info(0, &state, &value)) {
++		printf("HEROLTE TEE: no secure system answers\n");
++		goto out;
++	}
++	printf("HEROLTE TEE: it answers: state %u, interface %u.%u\n", state, value >> 16, value & 0xffff);
++	if (want < 2) {
++		goto out;
++	}
++	if (state != TEE_NOT_INITIALIZED) {
++		printf("HEROLTE TEE: already set up by somebody else, left alone\n");
++		goto out;
++	}
++	page = IOMallocContiguous(TEE_PAGE, TEE_PAGE, &physical);
++	if (page == NULL || physical == 0) {
++		printf("HEROLTE TEE: no memory\n");
++		goto out;
++	}
++	bzero(page, TEE_PAGE);
++	page->to.size = page->from.size = TEE_QUEUE;
++	tee_smc(TEE_FC_INIT, (uint32_t)physical, (uint32_t)((physical >> 32) & 0xffff) << 16 | (uint32_t)(2 * sizeof(struct tee_queue)),
++	    (uint32_t)__builtin_offsetof(struct tee_page, mcp) << 16 | (uint32_t)sizeof(struct tee_mcp), r);
++	printf("HEROLTE TEE: shared page given: answer %u, flags 0x%x\n", r[1], r[2]);
++	if (r[1] != 0) {
++		goto out;               /* (the page stays: the secure system may have kept its address) */
++	}
++	tee_time(page);
++	page->mcp.message[0] = TEE_IV_TIME;
++	page->mcp.message[1] = 0;
++	page->mcp.message[2] = (uint32_t)__builtin_offsetof(struct tee_page, time);
++	page->mcp.message[3] = sizeof(page->time);
++	tee_smc(TEE_SIQ, 0, 0, 0, r);
++	for (unsigned ms = 0; ms < 3000 && r[1] == 0; ms++) {
++		if (!tee_info(0, &state, &value) || state != TEE_NOT_INITIALIZED) {
++			break;
++		}
++		tee_smc(TEE_YIELD, 0, 0, 0, r);
++		IOSleep(1);
++	}
++	printf("HEROLTE TEE: set up: state %u\n", state);
++	if (state != TEE_INITIALIZED) {
++		goto out;
++	}
++	for (unsigned i = 0; i < 128; i++) {
++		page->mcp.message[i] = 0;
++	}
++	if (tee_command(page, TEE_CMD_VERSION, &result)) {
++		char name[65];
++
++		memcpy(name, (const void *)(uintptr_t)&page->mcp.message[2], 64);
++		name[64] = 0;
++		printf("HEROLTE TEE: version answer %u: \"%s\", interface 0x%x, containers 0x%x, programs 0x%x\n", result, name,
++		    page->mcp.message[18], page->mcp.message[21], page->mcp.message[23]);
++	}
++out:
++	thread_bind(NULL);
++	thread_terminate(current_thread());
++}
++
++void
++herolte_tee27_start(void)
++{
++	uint32_t want = 0;
++	thread_t thread;
++
++	(void)PE_parse_boot_argn("herotee", &want, sizeof(want));
++	if (want != 0 && kernel_thread_start(tee_thread, (void *)(uintptr_t)want, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1275,6 +1275,9 @@
+ 	/* the rear camera's experiment driver, herorear=N (bsd/dev/herolte_rearcam27.c) */
+ 	extern void herolte_rearcam27_start(void);
+ 	herolte_rearcam27_start();
++	/* the secure system, tests: herotee=1 or 2 (bsd/dev/herolte_tee27.c) */
++	extern void herolte_tee27_start(void);
++	herolte_tee27_start();
+ 	/* Bluetooth, boot-arg herobt= (bsd/dev/herolte_bt27.c) */
+ 	extern void herolte_bt27_start(void);
+ 	herolte_bt27_start();
