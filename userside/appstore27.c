@@ -688,6 +688,123 @@ for_mobile(const char *root)
 	}
 }
 
+/*
+ * The icon service draws an app's icon once and keeps it. Asked while it cannot answer in time (the first starts, with
+ * everything being built) it kept its "no icon" picture instead, under a dozen apps' names, for good: Clock, Translate and
+ * others showed a grid. That picture is one file that many records of the index name; no real icon is. Then the whole store
+ * goes, before anybody asks for an icon, and is drawn anew: three times at most, ever.
+ */
+#define ICONS        P("/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache")
+#define ICONS_AGAIN  P("/private/var/herolte/state/icons-again")
+#define ICONS_SHARED 7
+
+static int
+hex(char c)
+{
+	return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+/* the name of a picture's file, <UUID>.isdata, as the index has it */
+static bool
+picture_id(const char *name, unsigned char id[16])
+{
+	int n = 0;
+
+	if (strlen(name) != 36 + 7 || strcmp(name + 36, ".isdata") != 0) {
+		return false;
+	}
+	for (int i = 0; i < 36; i++) {
+		if (i == 8 || i == 13 || i == 18 || i == 23) {
+			if (name[i] != '-') {
+				return false;
+			}
+			continue;
+		}
+		if (hex(name[i]) < 0) {
+			return false;
+		}
+		id[n / 2] = (unsigned char)(n % 2 ? id[n / 2] | hex(name[i]) : hex(name[i]) << 4);
+		n++;
+	}
+	return n == 32;
+}
+
+/* how many records of STORE's index name the picture that most of them name */
+static int
+most_shared(const char *store)
+{
+	char path[1024];
+	struct stat st;
+	unsigned char *index = NULL;
+	struct dirent *de;
+	DIR *dir;
+	int fd, most = 0;
+
+	if (!join(path, sizeof(path), store, "store.index") || (fd = open(path, O_RDONLY | O_NOFOLLOW)) < 0) {
+		return 0;
+	}
+	if (fstat(fd, &st) == 0 && st.st_size >= 16 && st.st_size <= 64 << 20 && (index = malloc((size_t)st.st_size)) != NULL &&
+	    read(fd, index, (size_t)st.st_size) == (ssize_t)st.st_size && (dir = opendir(store)) != NULL) {
+		while ((de = readdir(dir)) != NULL) {
+			unsigned char id[16];
+			int n = 0;
+
+			if (!picture_id(de->d_name, id)) {
+				continue;
+			}
+			for (off_t o = 0; o + 16 <= st.st_size; o += 4) {
+				n += index[o] == id[0] && memcmp(index + o, id, 16) == 0;
+			}
+			most = n > most ? n : most;
+		}
+		closedir(dir);
+	}
+	free(index);
+	close(fd);
+	return most;
+}
+
+static void
+icons_again(void)
+{
+	char store[1024], times[2] = { '0', 0 };
+	struct dirent *de;
+	DIR *dir;
+	bool gone = false;
+	int fd = open(ICONS_AGAIN, O_RDONLY | O_NOFOLLOW);
+
+	if (fd >= 0) {
+		(void)!read(fd, times, 1);
+		close(fd);
+	}
+	if ((dir = opendir(ICONS)) == NULL) {
+		return;
+	}
+	while ((de = readdir(dir)) != NULL) {
+		int n;
+
+		if (de->d_name[0] == '.' || !join(store, sizeof(store), ICONS, de->d_name) || (n = most_shared(store)) == 0) {
+			continue;
+		}
+		if (n < ICONS_SHARED || times[0] < '0' || times[0] > '2') {
+			say("icons: one picture has at most %d names (made anew %s times)", n, times);
+			continue;
+		}
+		times[0]++;
+		if (!put_text(ICONS_AGAIN, times)) {    /* (never without the count) */
+			break;
+		}
+		remove_tree(store);
+		gone = true;
+		say("icons: %d names had the same picture: all are drawn anew (%s of 3)", n, times);
+		break;
+	}
+	closedir(dir);
+	if (gone && there(PREFIX "/usr/bin/killall")) {
+		run_prefix(PREFIX "/usr/bin/killall", "-9", "iconservicesagent");
+	}
+}
+
 /* ---- what it does ----------------------------------------------------------------------------------------------- */
 
 static int
@@ -816,6 +933,7 @@ main(int argc, char **argv)
 		printf("usage: appstore27 [undo|redo]\n");
 		return 2;
 	}
+	icons_again();
 	/* the tool that had the autorun slot before */
 	if (strcmp(base, "autorun") == 0 && access(HERO "/autorun-next", X_OK) == 0) {
 		run(HERO "/autorun-next", NULL, NULL);
