@@ -204,6 +204,7 @@ static const char *const unused_jobs[] = {
 	"uarpassetmanagerd", "dockaccessoryd", "homeenergyd", "finhealthd", "healthrecordsd", "devicerecoveryassistant",
 	"askpermissiond", "tipsd", "accessibility.axassetsd", "screenshotsyncd", "findmy.findmybeaconingd", "parsec-fbf",
 	"biomesyncd",
+	"assetsubscriptiond",                   /* asks for the Siri language models: unpacked for minutes, begun again at each start */
 };
 #define ALL_SERVICES    "/private/var/herolte/all-services"
 
