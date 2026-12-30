@@ -13,7 +13,7 @@ diff --git a/bsd/dev/herolte_tee27.c b/bsd/dev/herolte_tee27.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/herolte_tee27.c
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,248 @@
 +/*
 + * The Galaxy S7's (HEROLTE, Exynos 8890) secure system on iOS 27: Trustonic's Kinibi, which the bootloader starts at EL3/S-EL1
 + * and which alone may talk to the fingerprint reader. Stage 1, tests only:
@@ -45,7 +45,6 @@ new file mode 100644
 +
 +extern struct processor *thread_bind(struct processor *processor);
 +extern struct processor *cpu_to_processor(int cpu);
-+extern void *IOMallocContiguous(vm_size_t size, vm_size_t alignment, uint64_t *physical);
 +extern void IOSleep(unsigned milliseconds);
 +
 +#define TEE_FC_INIT     0xff000001u
@@ -87,6 +86,18 @@ new file mode 100644
 +_Static_assert(sizeof(struct tee_queue) == 524, "the queues follow each other without a gap");
 +_Static_assert(__builtin_offsetof(struct tee_page, mcp) == 1048, "the place the Linux driver uses");
 +_Static_assert(sizeof(struct tee_page) <= TEE_PAGE, "one page");
++
++static uint8_t tee_shared[TEE_PAGE] __attribute__((aligned(TEE_PAGE)));        /* (the kernel's own data lies in one piece) */
++
++/* where the processor finds a kernel address in memory; 0: nowhere */
++static uint64_t
++tee_physical(const void *at)
++{
++	uint64_t par;
++
++	__asm__ volatile ("at s1e1r, %1\n isb\n mrs %0, par_el1" : "=r" (par) : "r" (at) : "memory");
++	return (par & 1) != 0 ? 0 : (par & 0x0000fffffffff000ull) | ((uintptr_t)at & 0xfff);
++}
 +
 +/* one call into the secure system; four 32-bit answers */
 +static void
@@ -192,12 +203,13 @@ new file mode 100644
 +		printf("HEROLTE TEE: already set up by somebody else, left alone\n");
 +		goto out;
 +	}
-+	page = IOMallocContiguous(TEE_PAGE, TEE_PAGE, &physical);
-+	if (page == NULL || physical == 0) {
-+		printf("HEROLTE TEE: no memory\n");
++	page = (struct tee_page *)(void *)tee_shared;
++	bzero(page, TEE_PAGE);
++	physical = tee_physical(page);
++	if (physical == 0 || (physical & (TEE_PAGE - 1)) != 0) {
++		printf("HEROLTE TEE: the page is not where it should be: 0x%llx\n", (unsigned long long)physical);
 +		goto out;
 +	}
-+	bzero(page, TEE_PAGE);
 +	page->to.size = page->from.size = TEE_QUEUE;
 +	tee_smc(TEE_FC_INIT, (uint32_t)physical, (uint32_t)((physical >> 32) & 0xffff) << 16 | (uint32_t)(2 * sizeof(struct tee_queue)),
 +	    (uint32_t)__builtin_offsetof(struct tee_page, mcp) << 16 | (uint32_t)sizeof(struct tee_mcp), r);

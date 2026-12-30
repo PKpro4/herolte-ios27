@@ -57,7 +57,7 @@ new file mode 100644
 +#define HRM_PINS_PA     0x136d0000u
 +#define HRM_CHIP        0x51u
 +#define HRM_POWER       0x60u
-+#define HRM_DISPLAY     0x15u           /* the MAX77838's BUCK, LDO3, LDO1: the display's, on whenever it is */
++#define HRM_DISPLAY     0x05u           /* the MAX77838's LDO3, LDO1: the display's, on whenever it is (its BUCK is off on the S7) */
 +#define HRM_OURS        0x0au           /* LDO4, LDO2 */
 +
 +struct hrm_bus {
