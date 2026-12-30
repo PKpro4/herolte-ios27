@@ -19,6 +19,34 @@ def r(a, b):
 
 r('#define SBGL "/usr/local/starbite/lib/libsbgl.dylib"', '#define SBGL "/private/var/herolte/lib/libsbgl.dylib"')
 r('#include <unistd.h>\n', '#include <unistd.h>\n#include <pthread.h>\n')
+# Core Animation reads its own switches (CA_...) once, before the driver is loaded and has read mtl2-env: they are set here, first of all.
+# CA_DISABLE_GENERIC_SHADERS=1 without a line that says otherwise: until the function made for an effect is there, Core Animation draws with
+# one that can do everything. On this GPU that one is slow, and what it read of the target came back empty: black boxes round labels and
+# icons and black corners whenever something new appeared. The functions made for each effect are in the shader pack.
+r('''__attribute__((constructor))
+''', '''__attribute__((constructor(101))) static void
+hero_switches(void)
+{
+	char line[256];
+	FILE *f = fopen("/private/var/herolte/mtl2-env", "r");
+
+	setenv("CA_DISABLE_GENERIC_SHADERS", "1", 0);
+	while (f && fgets(line, sizeof(line), f)) {
+		char *value = strchr(line, '=');
+
+		line[strcspn(line, "\\r\\n")] = 0;
+		if (strncmp(line, "CA_", 3) == 0 && value) {
+			*value = 0;
+			setenv(line, value + 1, 1);
+		}
+	}
+	if (f) {
+		fclose(f);
+	}
+}
+
+__attribute__((constructor))
+''')
 r('''static int
 gl_wanted(void)
 {
