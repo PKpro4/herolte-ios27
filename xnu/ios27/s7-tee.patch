@@ -13,7 +13,7 @@ diff --git a/bsd/dev/herolte_tee27.c b/bsd/dev/herolte_tee27.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/herolte_tee27.c
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,249 @@
 +/*
 + * The Galaxy S7's (HEROLTE, Exynos 8890) secure system on iOS 27: Trustonic's Kinibi, which the bootloader starts at EL3/S-EL1
 + * and which alone may talk to the fingerprint reader. Stage 1, tests only:
@@ -87,6 +87,7 @@ new file mode 100644
 +_Static_assert(__builtin_offsetof(struct tee_page, mcp) == 1048, "the place the Linux driver uses");
 +_Static_assert(sizeof(struct tee_page) <= TEE_PAGE, "one page");
 +
++_Static_assert(sizeof(struct tee_page) <= 4096, "what is used of it lies in one 4 KB page: the secure system's");
 +static uint8_t tee_shared[TEE_PAGE] __attribute__((aligned(TEE_PAGE)));        /* (the kernel's own data lies in one piece) */
 +
 +/* where the processor finds a kernel address in memory; 0: nowhere */
@@ -206,7 +207,7 @@ new file mode 100644
 +	page = (struct tee_page *)(void *)tee_shared;
 +	bzero(page, TEE_PAGE);
 +	physical = tee_physical(page);
-+	if (physical == 0 || (physical & (TEE_PAGE - 1)) != 0) {
++	if (physical == 0 || (physical & 0xfff) != 0) {
 +		printf("HEROLTE TEE: the page is not where it should be: 0x%llx\n", (unsigned long long)physical);
 +		goto out;
 +	}

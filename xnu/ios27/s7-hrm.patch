@@ -13,7 +13,7 @@ diff --git a/bsd/dev/herolte_hrm27.c b/bsd/dev/herolte_hrm27.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/herolte_hrm27.c
-@@ -0,0 +1,356 @@
+@@ -0,0 +1,364 @@
 +/*
 + * The Galaxy S7's (HEROLTE) heart rate sensor on iOS 27: a Maxim MAX86907 (I2C 0x51) on GPD3-3 (SCL) and GPD3-2 (SDA), fed by
 + * LDO2 (1.8 V) and LDO4 (3.3 V) of the MAX77838 (I2C 0x60) on GPD2-1 (SCL) and GPD2-0 (SDA). Both buses are driven by hand.
@@ -55,7 +55,8 @@ new file mode 100644
 +};
 +
 +#define HRM_PINS_PA     0x136d0000u
-+#define HRM_CHIP        0x51u
++/* where the sensor listens: 0x57 for the MAX86902 and later, 0x51 for the first MAX86900 (Samsung's driver asks in this order) */
++static uint8_t hrm_at = 0x57;
 +#define HRM_POWER       0x60u
 +#define HRM_DISPLAY     0x05u           /* the MAX77838's LDO3, LDO1: the display's, on whenever it is (its BUCK is off on the S7) */
 +#define HRM_OURS        0x0au           /* LDO4, LDO2 */
@@ -204,14 +205,14 @@ new file mode 100644
 +static bool
 +hrm_set(uint8_t reg, uint8_t value)
 +{
-+	return hrm_write(&hrm_chip, HRM_CHIP, reg, value);
++	return hrm_write(&hrm_chip, hrm_at, reg, value);
 +}
 +
 +/* hrm_mtx held */
 +static bool
 +hrm_light(bool on)
 +{
-+	uint8_t id[2] = { 0, 0 }, clear;
++	uint8_t id[2] = { 0, 0 }, clear = 0;
 +	bool ok;
 +
 +	if (hrm_pins == 0) {
@@ -235,11 +236,18 @@ new file mode 100644
 +	}
 +	hrm_lit = true;
 +	IOSleep(20);
-+	ok = hrm_read(&hrm_chip, HRM_CHIP, 0xfe, id, 2);
-+	printf("HEROLTE HRM: chip %s, part 0x%x, revision 0x%x\n", ok ? "answers" : "does not answer", id[1], id[0]);
++	hrm_at = 0x57;
++	ok = hrm_read(&hrm_chip, hrm_at, 0xfe, id, 2);
++	if (!ok) {
++		hrm_at = 0x51;
++		ok = hrm_read(&hrm_chip, hrm_at, 0xfe, id, 2);
++	}
++	(void)hrm_read(&hrm_power, HRM_POWER, 2, &clear, 1);
++	printf("HEROLTE HRM: chip %s at 0x%x, part 0x%x, revision 0x%x; supplies 0x%x, lines 0x%x\n", ok ? "answers" : "does not answer", hrm_at,
++	    id[1], id[0], clear, hrm_rd(hrm_chip.bank + 4));
 +	ok = ok && hrm_set(0x09, 0x40);
 +	IOSleep(10);
-+	ok = ok && hrm_read(&hrm_chip, HRM_CHIP, 0, &clear, 1) && hrm_read(&hrm_chip, HRM_CHIP, 1, &clear, 1) &&
++	ok = ok && hrm_read(&hrm_chip, hrm_at, 0, &clear, 1) && hrm_read(&hrm_chip, hrm_at, 1, &clear, 1) &&
 +	    hrm_set(0x0c, 0x40) && hrm_set(0x0d, 0x40) &&       /* the two lights, a quarter of their most */
 +	    hrm_set(0x11, 0x12) && hrm_set(0x12, 0) &&          /* red, then infrared */
 +	    hrm_set(0x0a, 0x6e) &&                              /* 400 a second, the widest range */
@@ -259,11 +267,11 @@ new file mode 100644
 +	uint8_t in = 0, out = 0, b[6];
 +	unsigned count, n = 0;
 +
-+	if (!hrm_read(&hrm_chip, HRM_CHIP, 4, &in, 1) || !hrm_read(&hrm_chip, HRM_CHIP, 6, &out, 1)) {
++	if (!hrm_read(&hrm_chip, hrm_at, 4, &in, 1) || !hrm_read(&hrm_chip, hrm_at, 6, &out, 1)) {
 +		return 0;
 +	}
 +	count = (unsigned)(in - out) & 31u;
-+	for (; n < count && n < most && hrm_read(&hrm_chip, HRM_CHIP, 7, b, 6); n++) {
++	for (; n < count && n < most && hrm_read(&hrm_chip, hrm_at, 7, b, 6); n++) {
 +		to[n].red = ((uint32_t)b[0] << 16 | (uint32_t)b[1] << 8 | b[2]) & 0x3ffffu;
 +		to[n].infrared = ((uint32_t)b[3] << 16 | (uint32_t)b[4] << 8 | b[5]) & 0x3ffffu;
 +	}
