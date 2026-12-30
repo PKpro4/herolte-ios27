@@ -13,7 +13,7 @@ diff --git a/bsd/dev/herolte_hrm27.c b/bsd/dev/herolte_hrm27.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/herolte_hrm27.c
-@@ -0,0 +1,355 @@
+@@ -0,0 +1,356 @@
 +/*
 + * The Galaxy S7's (HEROLTE) heart rate sensor on iOS 27: a Maxim MAX86907 (I2C 0x51) on GPD3-3 (SCL) and GPD3-2 (SDA), fed by
 + * LDO2 (1.8 V) and LDO4 (3.3 V) of the MAX77838 (I2C 0x60) on GPD2-1 (SCL) and GPD2-0 (SDA). Both buses are driven by hand.
@@ -48,6 +48,7 @@ new file mode 100644
 +
 +void herolte_hrm27_start(void);         /* bsd/kern/bsd_init.c */
 +extern void IOSleep(unsigned milliseconds);
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 +
 +struct hrm_sample {
 +	uint32_t red, infrared;

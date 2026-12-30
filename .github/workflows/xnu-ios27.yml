@@ -41,7 +41,7 @@ jobs:
           get() { git init -q "$1"; git -C "$1" fetch -q --depth 1 "$2" "$3"; git -C "$1" checkout -q FETCH_HEAD; test "$(git -C "$1" rev-parse HEAD)" = "$3"; }
           get scion https://github.com/Scion-Project/scion-kernel.git "$SCION_SHA"
           get s8plus https://github.com/Cypsix/s8plus-ios.git "$S8PLUS_SHA"
-          python3 xnu/ios27/prep.py scion s8plus xnu/ios27/s7-ios27.patch xnu/ios27/s7-extras.patch xnu/ios27/s7-camera.patch xnu/ios27/s7-bluetooth.patch xnu/ios27/s7-wifi.patch xnu/ios27/s7-torchoff.patch xnu/ios27/s7-vibration.patch xnu/ios27/s7-gpustat.patch xnu/ios27/s7-charger.patch xnu/ios27/s7-overlap.patch xnu/ios27/s7-testsafe.patch xnu/ios27/s7-sleep.patch xnu/ios27/s7-rearcam.patch xnu/ios27/s7-storage.patch xnu/ios27/s7-jit.patch xnu/ios27/s7-keys.patch xnu/ios27/s7-copyfault.patch xnu/ios27/s7-copywindow.patch xnu/ios27/s7-little.patch xnu/ios27/s7-traps.patch xnu/ios27/s7-tee.patch xnu/ios27/s7-hrm.patch
+          python3 xnu/ios27/prep.py scion s8plus xnu/ios27/s7-ios27.patch xnu/ios27/s7-extras.patch xnu/ios27/s7-camera.patch xnu/ios27/s7-bluetooth.patch xnu/ios27/s7-wifi.patch xnu/ios27/s7-torchoff.patch xnu/ios27/s7-vibration.patch xnu/ios27/s7-gpustat.patch xnu/ios27/s7-charger.patch xnu/ios27/s7-overlap.patch xnu/ios27/s7-testsafe.patch xnu/ios27/s7-sleep.patch xnu/ios27/s7-rearcam.patch xnu/ios27/s7-storage.patch xnu/ios27/s7-jit.patch xnu/ios27/s7-keys.patch xnu/ios27/s7-copyfault.patch xnu/ios27/s7-copywindow.patch xnu/ios27/s7-little.patch xnu/ios27/s7-traps.patch xnu/ios27/s7-tee.patch xnu/ios27/s7-hrm.patch xnu/ios27/s7-fast.patch
 
       - name: Tools
         run: |

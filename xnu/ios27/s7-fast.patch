@@ -1,0 +1,121 @@
+diff --git a/bsd/dev/herolte_wifi27.c b/bsd/dev/herolte_wifi27.c
+index df2d2cf..cb087e7 100644
+--- a/bsd/dev/herolte_wifi27.c
++++ b/bsd/dev/herolte_wifi27.c
+@@ -741,6 +741,34 @@ hw_tx(const uint8_t *frame, uint32_t len)
+ 	return true;
+ }
+ 
++/*
++ * A frame out of the memory shared with the chip, eight bytes a read: it is not cached, each read goes to the memory, and one
++ * read a byte took a whole Mongoose core while anything was downloaded.
++ */
++static void
++hw_copy_in(uint8_t *to, const volatile uint8_t *from, uint32_t len)
++{
++	while (len > 0 && ((uintptr_t)from & 7) != 0) {
++		*to++ = *from++;
++		len--;
++	}
++	while (len >= 32) {
++		const volatile uint64_t *w = (const volatile uint64_t *)(uintptr_t)from;
++		uint64_t four[4];
++
++		__asm__ volatile ("ldp %0, %1, [%4]\n ldp %2, %3, [%4, #16]" : "=&r" (four[0]), "=&r" (four[1]), "=&r" (four[2]),
++		    "=&r" (four[3]) : "r" (w) : "memory");
++		memcpy(to, four, sizeof(four));
++		to += 32;
++		from += 32;
++		len -= 32;
++	}
++	while (len > 0) {
++		*to++ = *from++;
++		len--;
++	}
++}
++
+ static void
+ hw_frame(const volatile uint8_t *f, uint32_t len)
+ {
+@@ -762,9 +790,7 @@ hw_frame(const volatile uint8_t *f, uint32_t len)
+ 	}
+ 	if (hw_en0 && (hw_keyed || hw_open) && len <= HAKIOS_NET_FRAME_MAX) {
+ 		static uint8_t frame[HAKIOS_NET_FRAME_MAX];     /* (only the service thread drains) */
+-		for (uint32_t i = 0; i < len; i++) {
+-			frame[i] = f[i];
+-		}
++		hw_copy_in(frame, f, len);
+ 		hakios_net_input(frame, len);
+ 	}
+ }
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 0fb3868..9ef4915 100755
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1264,6 +1264,18 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			/* the fade is drawn into the boot framebuffer: the DECON back on it first, with the picture shown */
+ 			fb->dppLeave("the display off", true, SFDPP_LEAVE_AGAIN);
+ 		}
++#endif
++#if defined(ARM64_BOARD_CONFIG_HEROLTE) && !defined(ARM64_BOARD_CONFIG_STARLTE)
++		/* the S7: the panel's memory is read a pixel at a time, uncached: seven halvings took a core for seconds. Black at once */
++		if (step == 0) {
++			for (uint32_t y = 0; y < fb->fHeight; y++) {
++				volatile uint64_t *two = (volatile uint64_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
++				for (uint32_t x = 0; x < fb->fWidth / 2; x++) {
++					two[x] = 0;
++				}
++			}
++		}
++		step = 7;
+ #endif
+ 		if (step <= 6) {
+ 			for (uint32_t y = 0; y < fb->fHeight; y++) {
+diff --git a/osfmk/arm64/starlte_amp.c b/osfmk/arm64/starlte_amp.c
+index 8d523c6..801a895 100755
+--- a/osfmk/arm64/starlte_amp.c
++++ b/osfmk/arm64/starlte_amp.c
+@@ -76,6 +76,16 @@ amp_type_of(pset_id_t pset_id)
+ }
+ 
+ /* the spill and steal edges, and the realtime ones, of a mode */
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++/*
++ * The S7: for a minute and more after a start its A53s had four times the work they can do while the Mongoose cores were idle
++ * four fifths of the time, as background never went up. Now what waits on the A53s goes up when they are much the busier: utility
++ * by a small weight, background by XNU's own. The interface goes before both there by its priority.
++ * herospill=0: as it was; N: background's weight.
++ */
++static uint32_t amp_hero_spill = AMP_SPILL_WEIGHT;
++#endif
++
+ static void
+ amp_give_matrices(uint32_t mode)
+ {
+@@ -91,6 +101,13 @@ amp_give_matrices(uint32_t mode)
+ 		for (pset_id_t dst = 0; dst < n; dst++) {
+ 			for (uint32_t bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++, i++) {
+ 				struct amp_edge e = amp_edge_tuned(mode, bucket, amp_type_of(src), amp_type_of(dst), &amp_tune);
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++				if (amp_hero_spill != 0 && mode != AMP_MODE_SYMMETRIC && bucket >= AMP_BUCKET_UT &&
++				    amp_type_of(src) == AMP_E && amp_type_of(dst) == AMP_P) {
++					e.allowed = e.steal = true;
++					e.weight = bucket == AMP_BUCKET_UT ? amp_hero_spill / 4 : amp_hero_spill;
++				}
++#endif
+ 				edges[i].sce_migration_allowed = e.allowed;
+ 				edges[i].sce_steal_allowed = e.steal;
+ 				edges[i].sce_migration_weight = e.weight;
+@@ -208,6 +225,12 @@ starlte_amp_init(void)
+ 		printf("STARLTE AMP: one cluster (%u processor sets): no policy\n", sched_num_psets);
+ 		return;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	if (PE_parse_boot_argn("herospill", &amp_hero_spill, sizeof(amp_hero_spill)) && amp_hero_spill > AMP_SPILL_MAX) {
++		amp_hero_spill = AMP_SPILL_WEIGHT;
++	}
++	printf("STARLTE AMP: background goes to the Mongoose cores by weight %u\n", amp_hero_spill);
++#endif
+ 	if (PE_parse_boot_argn("amp", &mode, sizeof(mode)) && !amp_mode_valid(mode)) {
+ 		printf("STARLTE AMP: amp=%u is no mode: symmetric\n", mode);
+ 		mode = AMP_MODE_SYMMETRIC;
