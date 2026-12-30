@@ -8,7 +8,6 @@
  *   autorun-bt          only with herobt=1 on the boot line; writes only when something has to change
  *   autorun-bt undo     the kept files put back
  * Then, once a start, iOS's own litter is cleared (clean27.c), and new web apps are put on the home screen (clips27.c).
- * NOT RUN ON A PHONE.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <errno.h>
@@ -183,6 +182,53 @@ undo(void)
 	return failed != 0;
 }
 
+/*
+ * Jobs an S7 has no use for, and that kept the slow cores, the memory and the storage busy for minutes after every start
+ * (com.apple. left out): what runs or feeds Apple's language models, Siri's training, the analysis of the photo library
+ * and of usage, reports to Apple, the Apple Watch, Thread and ultra-wideband radios. They are switched off in launchd's own list
+ * of overrides, from the next boot on; an empty file /private/var/herolte/all-services switches them on again.
+ */
+static const char *const unused_jobs[] = {
+	"modelcatalogd", "modelmanagerd", "generativeexperiencesd", "GenerativeFunctions.agentstored",
+	"intelligencecontextd", "intelligenceflowd", "intelligenceplatformd", "intelligencetasksd",
+	"knowledgeconstructiond", "servicesintelligenced", "callintelligenced", "visualintelligenced",
+	"privatecloudcomputed", "cloudos.meshnetd", "hybridsearchd", "spotlightknowledged", "spotlightknowledged.updater",
+	"siri.sirireaderd", "SiriTTSTrainingAgent", "speechmodeltrainingd", "speechmaintenanced", "mlruntimed",
+	"momentsd", "batteryintelligenced", "fitnessintelligenced", "photoanalysisd", "mediaanalysisd.service",
+	"duetexpertd", "suggestd", "osanalytics.osanalyticshelper.agent", "analyticsagent", "audioanalyticsd",
+	"inputanalyticsd", "geoanalyticsd", "ecosystemanalyticsd", "proactiveeventtrackerd", "cloudtelemetryd",
+	"dprivacyd", "spindump", "tailspind", "PerformanceTrace.ptpassivecollectiond", "diagnosticextensionsd",
+	"diagnosticspushd", "feedbackd", "nanoappregistryd", "nanobackupd", "nanomapscd", "nanomediaremotelinkagent",
+	"nanonewscd", "nanosystemsettingsd", "nanotimekitcompaniond", "nanoweatherprefsd", "watchpresenced",
+	"activitysharingd", "threadradiod", "proximitycontrold", "accessorysensormgrd", "accessoryupdaterd",
+	"uarpassetmanagerd", "dockaccessoryd", "homeenergyd", "finhealthd", "healthrecordsd", "devicerecoveryassistant",
+	"askpermissiond", "tipsd", "accessibility.axassetsd", "screenshotsyncd", "findmy.findmybeaconingd", "parsec-fbf",
+	"biomesyncd",
+};
+#define ALL_SERVICES    "/private/var/herolte/all-services"
+
+static bool
+unused_off(CFMutableDictionaryRef overrides)
+{
+	const bool off = access(ALL_SERVICES, F_OK) != 0;
+	unsigned changed = 0;
+
+	for (size_t i = 0; overrides != NULL && i < sizeof(unused_jobs) / sizeof(unused_jobs[0]); i++) {
+		CFStringRef label = CFStringCreateWithFormat(NULL, NULL, CFSTR("com.apple.%s"), unused_jobs[i]);
+		const void *now = CFDictionaryGetValue(overrides, label);
+
+		if (off ? now != kCFBooleanTrue : now == kCFBooleanTrue) {
+			CFDictionarySetValue(overrides, label, off ? kCFBooleanTrue : kCFBooleanFalse);
+			changed++;
+		}
+		CFRelease(label);
+	}
+	if (changed != 0) {
+		printf("autorun-bt: %u jobs switched %s from the next boot\n", changed, off ? "off" : "on");
+	}
+	return changed != 0;
+}
+
 extern void clean27(void);              /* clean27.c */
 extern void clips27(void);              /* clips27.c */
 
@@ -235,6 +281,7 @@ jobs_on(int argc, char **argv)
 		CFRelease(label);
 		CFRelease(key);
 	}
+	over_changed = unused_off(overrides) || over_changed;
 	/* launchd.plist first: a job in both lists is harmless, a job in neither is not */
 	if (main_changed && !store(&files[0], main_plist)) {
 		return 1;
